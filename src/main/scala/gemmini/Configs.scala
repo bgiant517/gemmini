@@ -21,6 +21,7 @@ object GemminiConfigs {
   val defaultConfig = GemminiArrayConfig[SInt, Float, Float](
     // Datatypes
     inputType = SInt(8.W),
+    weightType = SInt(2.W),
     accType = SInt(32.W),
 
     spatialArrayOutputType = SInt(20.W),
@@ -35,13 +36,13 @@ object GemminiConfigs {
     dataflow = Dataflow.BOTH,
 
     // Scratchpad and accumulator
-    sp_capacity = CapacityInKilobytes(256),
-    acc_capacity = CapacityInKilobytes(64),
+    sp_capacity = CapacityInKilobytes(512),
+    acc_capacity = CapacityInKilobytes(256),
 
     sp_banks = 4,
-    acc_banks = 2,
+    acc_banks = 4,
 
-    sp_singleported = true,
+    sp_singleported = false,
     acc_singleported = false,
 
     // DNN options
@@ -60,7 +61,7 @@ object GemminiConfigs {
     ex_queue_length = 8,
 
     // DMA options
-    max_in_flight_mem_reqs = 16,
+    max_in_flight_mem_reqs = 32,
 
     dma_maxbytes = 64,
     dma_buswidth = 128,
@@ -81,7 +82,7 @@ object GemminiConfigs {
 
         val t_rec = in_to_rec_fn.io.out
 
-        val muladder = Module(new MulAddRecFN(f.expWidth, f.sigWidth))
+        val muladder = Module(new MulAddRecFN( f.expWidth, f.sigWidth))
         muladder.io.op := 0.U
         muladder.io.roundingMode := consts.round_near_even
         muladder.io.detectTininess := consts.tininess_afterRounding
@@ -123,7 +124,8 @@ object GemminiConfigs {
 
         val t_rec = in_to_rec_fn.io.out
 
-        val muladder = Module(new MulAddRecFN(f.expWidth, f.sigWidth))
+        val muladder = Module(new MulAddRecFN( f.expWidth, f.sigWidth))
+        // muladder.io.validin := true.B
         muladder.io.op := 0.U
         muladder.io.roundingMode := consts.round_near_even
         muladder.io.detectTininess := consts.tininess_afterRounding
@@ -144,6 +146,7 @@ object GemminiConfigs {
         val sat = Mux(sign, minsat, maxsat)
 
         Mux(overflow, sat, rec_fn_to_in.io.out.asTypeOf(t))
+        // fNFromRecFN(f.expWidth, f.sigWidth, muladder.io.out).asSInt
       },
       8, Float(8, 24), -1,
       identity = "1.0",
@@ -165,6 +168,7 @@ object GemminiConfigs {
 
   val dummyConfig = GemminiArrayConfig[DummySInt, Float, Float](
     inputType = DummySInt(8),
+    weightType = DummySInt(2),
     accType = DummySInt(32),
     spatialArrayOutputType = DummySInt(20),
     tileRows     = defaultConfig.tileRows,

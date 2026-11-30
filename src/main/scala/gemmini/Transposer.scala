@@ -170,7 +170,7 @@ class NaiveTransposer[T <: Data](val dim: Int, val dataType: T) extends Transpos
   }
 
   for (i <- 0 until dim) {
-    io.outCol.bits(i) := 0.U
+    io.outCol.bits(i) := 0.U.asTypeOf(dataType)   // typed zero (works for SInt & UInt)
     for (j <- 0 until dim) {
       when(countValue === j.U) {
         io.outCol.bits(i) := regArrayT(j)(i)

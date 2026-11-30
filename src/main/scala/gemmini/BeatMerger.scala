@@ -12,6 +12,9 @@ class BeatMergerOut(val spadWidth: Int, val accWidth: Int, val spadRows: Int, va
   val addr = UInt(log2Up(spadRows max accRows).W)
   val is_acc = Bool()
   val accumulate = Bool()
+  val is_fp = Bool()   // merged fp resadd: acc accumulate adds in fp32
+  val is_scale = Bool()   // merged per-channel scale routing
+  val scale_buf_id = UInt(GemminiISA.SCALE_BUF_ID_W.W)
   val has_acc_bitwidth = Bool()
   val mask = Vec((spadWidth max accWidth)/(alignedTo*8) max 1, Bool())
   val last = Bool()
@@ -85,9 +88,15 @@ class BeatMerger[U <: Data](beatBits: Int, maxShift: Int, spadWidth: Int, accWid
 
   io.out.bits.is_acc := req.bits.is_acc
   io.out.bits.accumulate := req.bits.accumulate
+  io.out.bits.is_fp := req.bits.is_fp
+  io.out.bits.is_scale := req.bits.is_scale
+  io.out.bits.scale_buf_id := req.bits.scale_buf_id
   io.out.bits.has_acc_bitwidth := req.bits.has_acc_bitwidth
   io.out.bits.last := last_sending
   io.out.bits.accumulate := req.bits.accumulate
+  io.out.bits.is_fp := req.bits.is_fp
+  io.out.bits.is_scale := req.bits.is_scale
+  io.out.bits.scale_buf_id := req.bits.scale_buf_id
   io.out.bits.has_acc_bitwidth := req.bits.has_acc_bitwidth
 
   when (bytesRead === (1.U << req.bits.lg_len_req).asUInt &&

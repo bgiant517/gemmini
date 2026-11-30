@@ -7,7 +7,7 @@ import Util._
 
 class Im2ColReadReq[T <: Data, U <: Data, V <: Data](config: GemminiArrayConfig[T, U, V]) extends Bundle {
 
-  val addr = new LocalAddr(config.sp_banks, config.sp_bank_entries, config.acc_banks, config.acc_bank_entries)
+  val addr = new LocalAddr(config.sp_banks, config.sp_bank_entries, config.acc_banks, config.acc_bank_entries, config.meshRows * config.tileRows)
   //dimension
   val ocol = UInt(8.W)
   val krow = UInt(4.W)

@@ -9,7 +9,6 @@ import GemminiISA._
 import Util._
 
 import midas.targetutils.PerfCounter
-import midas.targetutils.SynthesizePrintf
 
 
 // TODO unify this class with GemminiCmdWithDeps
@@ -51,6 +50,23 @@ class ReservationStation[T <: Data : Arithmetic, U <: Data, V <: Data](config: G
     val matmul_ex_completed = Output(UInt(log2Up(max_instructions_completed_per_type_per_cycle+1).W))
     val matmul_st_completed = Output(UInt(log2Up(max_instructions_completed_per_type_per_cycle+1).W))
 
+    val gemv_ld_completed = Output(UInt(log2Up(max_instructions_completed_per_type_per_cycle+1).W))
+    val gemv_ex_completed = Output(UInt(log2Up(max_instructions_completed_per_type_per_cycle+1).W))
+    val gemv_st_completed = Output(UInt(log2Up(max_instructions_completed_per_type_per_cycle+1).W))
+
+    val complete_cmd = Output(Bool())
+    // Bank of the retiring COMPLETE_CMD (0-7 = ranked bank, 0xF = default;
+    // valid when complete_cmd is high). Snapshotted into the GemminiCmd at
+    // frontend enqueue; drives the per-bank irq_pending counters in the
+    // Controller.
+    val complete_cmd_bank = Output(UInt(4.W))
+
+    // True while the store path still has in-flight work (write queues +
+    // StreamWriter xacts).  COMPLETE_CMD / FENCE_CMD must wait for this to
+    // go low before they retire, so IRQ/barrier semantics reflect actual
+    // memory completion rather than cmd_tracker DMA dispatch.
+    val writer_busy = Input(Bool())
+
     val busy = Output(Bool())
 
     val counter = new CounterEventIO()
@@ -66,8 +82,22 @@ class ReservationStation[T <: Data : Arithmetic, U <: Data, V <: Data](config: G
     val wraps_around = Bool()
 
     def overlaps(other: OpT): Bool = {
-      ((other.start <= start && (start < other.end || other.wraps_around)) ||
-        (start <= other.start && (other.start < end || wraps_around))) &&
+      val range_overlap =
+        ((other.start <= start && (start < other.end || other.wraps_around)) ||
+          (start <= other.start && (other.start < end || wraps_around)))
+
+      // merged per-channel scale: an is_scale op addresses scale_buf (a separate resident
+      // register file), NOT a spad/acc row. Every scale op carries LocalAddr.data == 0, and
+      // the <= / < comparators only look at is_acc_addr + full_acc_addr() (== data), so
+      // without this branch every scale op would falsely alias acc row 0 -- WAW-serialising
+      // all scale loads against each other and against every acc[0] access (bias/D mvin, ex
+      // preload/compute, mvout). Give scale its own namespace: two scale ops conflict only
+      // when they target the SAME resident slot.
+      val either_scale   = start.is_scale || other.start.is_scale
+      val scale_conflict = start.is_scale && other.start.is_scale &&
+        start.scale_buf_id === other.start.scale_buf_id
+
+      Mux(either_scale, scale_conflict, range_overlap) &&
         !(start.is_garbage() || other.start.is_garbage()) // TODO the "is_garbage" check might not really be necessary
     }
   }
@@ -150,7 +180,19 @@ class ReservationStation[T <: Data : Arithmetic, U <: Data, V <: Data](config: G
   val matmul_ld_completed = WireInit(false.B)
   val matmul_st_completed = WireInit(false.B)
   val matmul_ex_completed = WireInit(false.B)
+
+  val gemv_ld_issue_completed = WireInit(false.B)
+  val gemv_st_issue_completed = WireInit(false.B)
+  val gemv_ex_issue_completed = WireInit(false.B)
+
+  val gemv_ld_completed = WireInit(false.B)
+  val gemv_st_completed = WireInit(false.B)
+  val gemv_ex_completed = WireInit(false.B)
   
+  io.complete_cmd := false.B
+  val complete_cmd_w = WireInit(false.B)
+  val complete_cmd_bank_w = WireInit(0.U(4.W))
+
   io.conv_ld_completed := conv_ld_issue_completed +& conv_ld_completed
   io.conv_st_completed := conv_st_issue_completed +& conv_st_completed
   io.conv_ex_completed := conv_ex_issue_completed +& conv_ex_completed
@@ -158,6 +200,10 @@ class ReservationStation[T <: Data : Arithmetic, U <: Data, V <: Data](config: G
   io.matmul_ld_completed := matmul_ld_issue_completed +& matmul_ld_completed
   io.matmul_st_completed := matmul_st_issue_completed +& matmul_st_completed
   io.matmul_ex_completed := matmul_ex_issue_completed +& matmul_ex_completed
+
+  io.gemv_ld_completed := gemv_ld_issue_completed +& gemv_ld_completed
+  io.gemv_st_completed := gemv_st_issue_completed +& gemv_st_completed
+  io.gemv_ex_completed := gemv_ex_issue_completed +& gemv_ex_completed
 
   // Config values set by programmer
   val a_stride = Reg(UInt(a_stride_bits.W))
@@ -180,6 +226,48 @@ class ReservationStation[T <: Data : Arithmetic, U <: Data, V <: Data](config: G
 
   val alloc_fire = io.alloc.fire
 
+  // Per-slot bit-vectors indicating which entry (if any) in ldq/stq is
+  // being invalidated this cycle by a complete_on_issue entry
+  // (CONFIG_LOAD in ldq; CONFIG_STORE / CONFIG_NORM / COMPLETE_CMD /
+  // FENCE_CMD in stq).  The is_store / is_fence / is_complete_cmd alloc
+  // paths filter these slots out of their `new_entry.deps_*` so a
+  // same-cycle allocation does not capture a soon-to-be-invalid dep bit
+  // and stall forever (the inner issue block only clears deps for entries
+  // that already exist in the queue, not for the new entry being
+  // allocated this cycle).  exq has no complete_on_issue entries so no
+  // such vector is needed there.
+  val stq_invalidating_on_issue = {
+    val issue_valids = entries_st.map(e => e.valid && e.bits.ready() && !e.bits.issued)
+    val issue_sel    = PriorityEncoderOH(issue_valids)
+    val issue_entry  = Mux1H(issue_sel, entries_st)
+    val funct_issue  = issue_entry.bits.cmd.cmd.inst.funct
+    val is_complete  = funct_issue === COMPLETE_CMD
+    val is_fence     = funct_issue === FENCE_CMD
+    // COMPLETE/FENCE bypass the controller (io.valid forced false) so they
+    // are invalidated unconditionally on selection -- but only once the
+    // store path has fully drained (writer_busy low), so memory completion
+    // is real before retirement.  CONFIG entries dispatch through io.fire
+    // and so only invalidate when io.issue.st is ready.
+    val will_invalidate = issue_valids.reduce(_||_) && issue_entry.bits.complete_on_issue &&
+      Mux(is_complete || is_fence, !io.writer_busy, io.issue.st.ready)
+    VecInit(issue_sel.zip(entries_st).map { case (sel, e) =>
+      sel.asBool && will_invalidate && e.bits.complete_on_issue
+    })
+  }
+
+  val ldq_invalidating_on_issue = {
+    val issue_valids = entries_ld.map(e => e.valid && e.bits.ready() && !e.bits.issued)
+    val issue_sel    = PriorityEncoderOH(issue_valids)
+    val issue_entry  = Mux1H(issue_sel, entries_ld)
+    // Only CONFIG_LOAD is complete_on_issue in ldq; it dispatches through
+    // io.fire so it actually invalidates only when io.issue.ld is ready.
+    val will_invalidate = issue_valids.reduce(_||_) && issue_entry.bits.complete_on_issue &&
+      io.issue.ld.ready
+    VecInit(issue_sel.zip(entries_ld).map { case (sel, e) =>
+      sel.asBool && will_invalidate && e.bits.complete_on_issue
+    })
+  }
+
   io.alloc.ready := false.B
   when (io.alloc.valid) {
     val spAddrBits = 32
@@ -191,7 +279,9 @@ class ReservationStation[T <: Data : Arithmetic, U <: Data, V <: Data](config: G
     new_entry.issued := false.B
     new_entry.cmd := io.alloc.bits
 
-    new_entry.is_config := funct === CONFIG_CMD
+    // CONFIG_PWL touches no scratchpad/acc state, so it must be treated as a config entry
+    // (no operands, no hazards) or it would manufacture false dependencies.
+    new_entry.is_config := funct === CONFIG_CMD || funct === CONFIG_PWL
 
     val op1 = Wire(UDValid(new OpT))
     op1.valid := false.B
@@ -211,6 +301,32 @@ class ReservationStation[T <: Data : Arithmetic, U <: Data, V <: Data](config: G
     } .otherwise {
       new_entry.opa := Mux(op1.valid, op1, op2)
       new_entry.opb := op2
+    }
+
+    // merged per-channel scale: declare the mvout's scale_buf READ so the RS can track the
+    // real RAW against the ldScale that fills that slot.
+    //
+    // A mvout snapshots scale_buf(scale_buf_id) at Scratchpad dispatch (Scratchpad.scala:280).
+    // scale_buf is a separate resident file, not a spad/acc row, so the ordinary range check
+    // cannot see the dependency: a store's deps_ld only fires on an address OVERLAP, and
+    // ldScale writes scale_buf -- not the acc rows this mvout reads. Until now the ordering
+    // came only from ldScale's accidental acc[0] aliasing, which holds solely when the mvout's
+    // acc range happens to include row 0 (observed failure: multi-tile per-channel corruption,
+    // wrong channels 0..63). Declaring it here makes the dependency explicit and exact.
+    //
+    // opb is free for stores: op1/dst are invalid there, so opa and opb are both op2, and no
+    // dependency computation reads a store entry's opb.
+    when (funct === STORE_CMD) {
+      val mvout_rs2 = cmd.rs2.asTypeOf(new MvoutRs2(mvout_rows_bits, mvout_cols_bits, local_addr_t))
+      val scale_read = WireInit(0.U.asTypeOf(local_addr_t))
+      scale_read.is_acc_addr  := true.B
+      scale_read.is_scale     := true.B
+      scale_read.scale_buf_id := mvout_rs2.scale_buf_id
+
+      new_entry.opb.valid            := true.B
+      new_entry.opb.bits.start        := scale_read
+      new_entry.opb.bits.end          := scale_read
+      new_entry.opb.bits.wraps_around := false.B
     }
 
     op1.valid := funct === PRELOAD_CMD || funct_is_compute
@@ -292,9 +408,13 @@ class ReservationStation[T <: Data : Arithmetic, U <: Data, V <: Data](config: G
       dst.bits.wraps_around := dst.bits.start.add_with_overflow(total_mvin_rows)._2
     }
 
+    val is_complete_cmd = funct === COMPLETE_CMD
+    val is_fence_cmd    = funct === FENCE_CMD
+
     val is_load = funct === LOAD_CMD || funct === LOAD2_CMD || funct === LOAD3_CMD || (funct === CONFIG_CMD && config_cmd_type === CONFIG_LOAD)
     val is_ex = funct === PRELOAD_CMD || funct_is_compute || (funct === CONFIG_CMD && config_cmd_type === CONFIG_EX)
-    val is_store = funct === STORE_CMD || (funct === CONFIG_CMD && (config_cmd_type === CONFIG_STORE || config_cmd_type === CONFIG_NORM))
+    val is_store = funct === STORE_CMD || (funct === CONFIG_CMD && (config_cmd_type === CONFIG_STORE || config_cmd_type === CONFIG_NORM)) || is_complete_cmd || is_fence_cmd ||
+      funct === CONFIG_PWL
     val is_norm = funct === CONFIG_CMD && config_cmd_type === CONFIG_NORM // normalization commands are a subset of store commands, so they still go in the store queue
 
     new_entry.q := Mux1H(Seq(
@@ -307,7 +427,30 @@ class ReservationStation[T <: Data : Arithmetic, U <: Data, V <: Data](config: G
     assert(ldq < exq && exq < stq)
 
     val not_config = !new_entry.is_config
-    when (is_load) {
+    when(is_complete_cmd){
+      new_entry.deps_ld := VecInit(entries_ld.map(_ => false.B))
+      new_entry.deps_ex := VecInit(entries_ex.map(_ => false.B))
+      new_entry.deps_st := VecInit(entries_st.zipWithIndex.map { case (e, i) =>
+        e.valid && !stq_invalidating_on_issue(i)
+      })
+    }.elsewhen (is_fence_cmd) {
+      // HW barrier: wait for ALL currently-valid prior ops in every queue
+      // before any subsequent op may pass.  Subsequent allocations see this
+      // fence entry as a valid store-queue entry until it issues, so their
+      // deps_st bit covers it -- chaining the barrier downstream as well.
+      //
+      // Exclude slots invalidated this cycle by a complete_on_issue entry
+      // (CONFIG_LOAD in ldq; CONFIG_STORE / CONFIG_NORM / COMPLETE_CMD /
+      // FENCE_CMD in stq) -- same race as the is_store path: those slots
+      // go invalid at end of cycle and the inner issue block does not
+      // cover the new entry being allocated this cycle.  exq has no
+      // complete_on_issue entries so no mask is needed there.
+      new_entry.deps_ld := VecInit(entries_ld.zipWithIndex.map { case (e, i) =>
+        e.valid && !ldq_invalidating_on_issue(i) })
+      new_entry.deps_ex := VecInit(entries_ex.map(_.valid))
+      new_entry.deps_st := VecInit(entries_st.zipWithIndex.map { case (e, i) =>
+        e.valid && !stq_invalidating_on_issue(i) })
+    }.elsewhen (is_load) {
       // war (after ex/st) | waw (after ex)
       new_entry.deps_ld := VecInit(entries_ld.map { e => e.valid && !e.bits.issued }) // same q
 
@@ -315,8 +458,22 @@ class ReservationStation[T <: Data : Arithmetic, U <: Data, V <: Data](config: G
         (new_entry.opa.bits.overlaps(e.bits.opa.bits) && e.bits.opa.valid) || // waw if preload, war if compute
         (new_entry.opa.bits.overlaps(e.bits.opb.bits) && e.bits.opb.valid))}) // war
 
-      new_entry.deps_st := VecInit(entries_st.map { e => e.valid && e.bits.opa.valid && not_config &&
-        new_entry.opa.bits.overlaps(e.bits.opa.bits)})  // war
+      new_entry.deps_st := VecInit(entries_st.map { e =>
+        // FENCE_CMD has no opa, so the overlap check below cannot catch it.
+        // Add an explicit FENCE wait so that LOAD after FENCE is always stalled
+        // until the fence retires, matching the "wait for ALL prior ops" intent.
+        e.valid && (
+          (e.bits.cmd.cmd.inst.funct === FENCE_CMD) ||
+          (e.bits.opa.valid && not_config &&
+           new_entry.opa.bits.overlaps(e.bits.opa.bits)) ||   // war
+          // merged per-channel scale: a store's scale_buf read is declared in opb, so the
+          // WAR direction needs its own check -- an ldScale refilling a resident slot must
+          // wait for prior mvouts that still have to snapshot that slot. Without this, the
+          // next channel tile's ldScale overwrites scale_buf before the previous tile's
+          // mvout has read it (observed: multi-tile corruption, wrong channels 0..63).
+          (e.bits.opb.valid && not_config &&
+           new_entry.opa.bits.overlaps(e.bits.opb.bits))      // war on scale_buf
+        )})
     }.elsewhen (is_ex) {
       // raw (after ld) | war (after st) | waw (after ld)
       new_entry.deps_ld := VecInit(entries_ld.map { e => e.valid && e.bits.opa.valid && not_config && (
@@ -325,22 +482,34 @@ class ReservationStation[T <: Data : Arithmetic, U <: Data, V <: Data](config: G
 
       new_entry.deps_ex := VecInit(entries_ex.map { e => e.valid && !e.bits.issued }) // same q
 
-      new_entry.deps_st := VecInit(entries_st.map { e => e.valid && e.bits.opa.valid && not_config && new_entry.opa_is_dst &&
-        new_entry.opa.bits.overlaps(e.bits.opa.bits)})  // war
+      new_entry.deps_st := VecInit(entries_st.map { e =>
+        // Same FENCE-pass-through hole as the is_load branch: catch it explicitly.
+        e.valid && (
+          (e.bits.cmd.cmd.inst.funct === FENCE_CMD) ||
+          (e.bits.opa.valid && not_config && new_entry.opa_is_dst &&
+           new_entry.opa.bits.overlaps(e.bits.opa.bits))   // war
+        )})
     }.otherwise {
       // raw (after ld/ex)
-      new_entry.deps_ld := VecInit(entries_ld.map { e => e.valid && e.bits.opa.valid && not_config &&
-        new_entry.opa.bits.overlaps(e.bits.opa.bits)})  // raw
+      new_entry.deps_ld := VecInit(entries_ld.map { e => e.valid && e.bits.opa.valid && not_config && (
+        new_entry.opa.bits.overlaps(e.bits.opa.bits) ||                             // raw on spad/acc rows
+        // merged per-channel scale: opb declares the scale_buf slot this mvout snapshots,
+        // so a mvout waits for the ldScale that fills that slot (see the opb setup above).
+        (new_entry.opb.valid && new_entry.opb.bits.overlaps(e.bits.opa.bits)))})    // raw on scale_buf
 
       new_entry.deps_ex := VecInit(entries_ex.map { e => e.valid && e.bits.opa.valid && not_config &&
         e.bits.opa_is_dst && new_entry.opa.bits.overlaps(e.bits.opa.bits)}) // raw only if ex is preload
 
-      new_entry.deps_st := VecInit(entries_st.map { e => e.valid && !e.bits.issued }) // same q
+      new_entry.deps_st := VecInit(entries_st.zipWithIndex.map { case (e, i) =>
+        // Exclude slots invalidated this cycle by a complete_on_issue entry --
+        // see comment on `stq_invalidating_on_issue` for why.
+        e.valid && !e.bits.issued && !stq_invalidating_on_issue(i)
+      }) // same q
     }
 
     new_entry.allocated_at := instructions_allocated
 
-    new_entry.complete_on_issue := new_entry.is_config && new_entry.q =/= exq
+    new_entry.complete_on_issue := new_entry.is_config && new_entry.q =/= exq || is_complete_cmd || is_fence_cmd
 
     Seq(
       (ldq, entries_ld, new_allocs_oh_ld, reservation_station_entries_ld),
@@ -349,7 +518,15 @@ class ReservationStation[T <: Data : Arithmetic, U <: Data, V <: Data](config: G
       .foreach { case (q, entries_type, new_allocs_type, entries_count) =>
         when (new_entry.q === q) {
           val is_full = PopCount(Seq(dst.valid, op1.valid, op2.valid)) > 1.U
-          when (q =/= exq) { assert(!is_full) }
+          when (q =/= exq) { 
+            assert(!is_full,
+                    p"RS-BUG: q=$q funct=$funct dst.v=${dst.valid} op1.v=${op1.valid} op2.v=${op2.valid} rs1=${cmd.rs1} rs2=${cmd.rs2}")
+          }
+          // when (q =/= exq) {
+          //   when (is_full) {
+          //   }
+          //   assert(!is_full)
+          // }
 
           // looking for the first invalid entry
           val alloc_id = MuxCase((entries_count - 1).U, entries_type.zipWithIndex.map { case (e, i) => !e.valid -> i.U })
@@ -388,6 +565,10 @@ class ReservationStation[T <: Data : Arithmetic, U <: Data, V <: Data](config: G
     }
   }
 
+  // Capture writer_busy outside the foreach below, since the `io` lambda
+  // parameter inside shadows the module's io bundle.
+  val writer_busy = io.writer_busy
+
   // Issue commands which are ready to be issued
   Seq((ldq, io.issue.ld, entries_ld), (exq, io.issue.ex, entries_ex), (stq, io.issue.st, entries_st))
     .foreach { case (q, io, entries_type) =>
@@ -401,7 +582,10 @@ class ReservationStation[T <: Data : Arithmetic, U <: Data, V <: Data](config: G
 
     val issue_entry = Mux1H(issue_sel, entries_type)
 
-    io.valid := issue_valids.reduce(_||_)
+    val is_complete_cmd_issue = issue_entry.bits.cmd.cmd.inst.funct === COMPLETE_CMD
+    val is_fence_cmd_issue    = issue_entry.bits.cmd.cmd.inst.funct === FENCE_CMD
+
+    io.valid := issue_valids.reduce(_||_) && !is_complete_cmd_issue && !is_fence_cmd_issue
     io.cmd := issue_entry.bits.cmd
     // use the most significant 2 bits to indicate instruction type
     io.rob_id := global_issue_id
@@ -409,8 +593,13 @@ class ReservationStation[T <: Data : Arithmetic, U <: Data, V <: Data](config: G
     val complete_on_issue = entries_type(issue_id).bits.complete_on_issue
     val from_conv_fsm = entries_type(issue_id).bits.cmd.from_conv_fsm
     val from_matmul_fsm = entries_type(issue_id).bits.cmd.from_matmul_fsm
+    val from_gemv_fsm = entries_type(issue_id).bits.cmd.from_gemv_fsm
 
-    when (io.fire) {
+    // Gate COMPLETE/FENCE retirement on writer_busy so the IRQ pulse and
+    // the barrier release happen only after all prior store traffic has
+    // been acked on the memory side.
+    val complete_fence_retire = (is_complete_cmd_issue || is_fence_cmd_issue) && !writer_busy
+    when (io.fire || complete_fence_retire) {
       entries_type.zipWithIndex.foreach { case (e, i) =>
         when (issue_sel(i)) {
           e.bits.issued := true.B
@@ -425,8 +614,19 @@ class ReservationStation[T <: Data : Arithmetic, U <: Data, V <: Data](config: G
         entries_type_.zipWithIndex.foreach { case (e, i) =>
           val deps_type = if (q == ldq) e.bits.deps_ld
                           else if (q == exq) e.bits.deps_ex else e.bits.deps_st
+          // COMPLETE_CMD and FENCE_CMD must wait for actual completion of
+          // prior ops, not just for them to issue.  Treat both as "deferred"
+          // dependents so same-queue deps are cleared only via io.completed.
+          val dependent_is_complete_cmd = e.bits.cmd.cmd.inst.funct === COMPLETE_CMD ||
+                                          e.bits.cmd.cmd.inst.funct === FENCE_CMD
+          val complete_cmd_valid = dependent_is_complete_cmd && e.valid
+          
           when (q === q_) {
-            deps_type(issue_id) := false.B
+            when (!complete_cmd_valid) {
+              deps_type(issue_id) := false.B
+            }.elsewhen (issue_entry.bits.complete_on_issue) {
+              deps_type(issue_id) := false.B
+            }
           }.otherwise {
             when (issue_entry.bits.complete_on_issue) {
               deps_type(issue_id) := false.B
@@ -434,7 +634,10 @@ class ReservationStation[T <: Data : Arithmetic, U <: Data, V <: Data](config: G
           }
         }
       }
-
+      when (complete_on_issue && is_complete_cmd_issue) {
+        complete_cmd_w := true.B
+        complete_cmd_bank_w := issue_entry.bits.cmd.bank_id
+      }
       // If the instruction completed on issue, then notify the conv/matmul FSMs that another one of their commands
       // completed
       when (q === ldq) { conv_ld_issue_completed := complete_on_issue && from_conv_fsm }
@@ -444,9 +647,15 @@ class ReservationStation[T <: Data : Arithmetic, U <: Data, V <: Data](config: G
       when (q === ldq) { matmul_ld_issue_completed := complete_on_issue && from_matmul_fsm }
       when (q === stq) { matmul_st_issue_completed := complete_on_issue && from_matmul_fsm }
       when (q === exq) { matmul_ex_issue_completed := complete_on_issue && from_matmul_fsm }
+
+      when (q === ldq) { gemv_ld_issue_completed := complete_on_issue && from_gemv_fsm }
+      when (q === stq) { gemv_st_issue_completed := complete_on_issue && from_gemv_fsm }
+      when (q === exq) { gemv_ex_issue_completed := complete_on_issue && from_gemv_fsm }
     }
   }
 
+  io.complete_cmd := complete_cmd_w
+  io.complete_cmd_bank := complete_cmd_bank_w
   // Mark entries as completed once they've returned
   when (io.completed.fire) {
     val type_width = log2Up(res_max_per_type)
@@ -459,6 +668,7 @@ class ReservationStation[T <: Data : Arithmetic, U <: Data, V <: Data](config: G
 
       conv_ld_completed := entries_ld(issue_id).bits.cmd.from_conv_fsm
       matmul_ld_completed := entries_ld(issue_id).bits.cmd.from_matmul_fsm
+      gemv_ld_completed := entries_ld(issue_id).bits.cmd.from_gemv_fsm
 
       assert(entries_ld(issue_id).valid)
     }.elsewhen (queue_type === exq) {
@@ -467,7 +677,8 @@ class ReservationStation[T <: Data : Arithmetic, U <: Data, V <: Data](config: G
 
       conv_ex_completed := entries_ex(issue_id).bits.cmd.from_conv_fsm
       matmul_ex_completed := entries_ex(issue_id).bits.cmd.from_matmul_fsm
-      
+      gemv_ex_completed := entries_ex(issue_id).bits.cmd.from_gemv_fsm
+
       assert(entries_ex(issue_id).valid)
     }.elsewhen (queue_type === stq) {
       entries.foreach(_.bits.deps_st(issue_id) := false.B)
@@ -475,7 +686,8 @@ class ReservationStation[T <: Data : Arithmetic, U <: Data, V <: Data](config: G
 
       conv_st_completed := entries_st(issue_id).bits.cmd.from_conv_fsm
       matmul_st_completed := entries_st(issue_id).bits.cmd.from_matmul_fsm
-      
+      gemv_st_completed := entries_st(issue_id).bits.cmd.from_gemv_fsm
+
       assert(entries_st(issue_id).valid)
     }.otherwise {
       assert(queue_type =/= 3.U)
@@ -539,16 +751,6 @@ class ReservationStation[T <: Data : Arithmetic, U <: Data, V <: Data](config: G
     printf(p"Utilization ld q: $utilization_ld_q\n")
     printf(p"Utilization st q: $utilization_st_q\n")
     printf(p"Utilization ex q: $utilization_ex_q\n")
-
-    if (use_firesim_simulation_counters) {
-      printf(SynthesizePrintf("Utilization: %d\n", utilization))
-      printf(SynthesizePrintf("Utilization ld q (incomplete): %d\n", utilization_ld_q_unissued))
-      printf(SynthesizePrintf("Utilization st q (incomplete): %d\n", utilization_st_q_unissued))
-      printf(SynthesizePrintf("Utilization ex q (incomplete): %d\n", utilization_ex_q_unissued))
-      printf(SynthesizePrintf("Utilization ld q: %d\n", utilization_ld_q))
-      printf(SynthesizePrintf("Utilization st q: %d\n", utilization_st_q))
-      printf(SynthesizePrintf("Utilization ex q: %d\n", utilization_ex_q))
-    }
 
     printf(p"Packed deps: $packed_deps\n")
   }

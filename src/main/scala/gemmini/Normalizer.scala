@@ -29,10 +29,11 @@ class IExpConst[T <: Data](acc_t: T) extends Bundle {
   val qln2_inv = acc_t.cloneType
 }
 
+// Pipelined version 1
+
+
 class AccumulationLanes[T <: Data](num_stats: Int, acc_t: T, n_lanes: Int, latency: Int)(implicit ev: Arithmetic[T])
   extends Module {
-  // Each lane computes a sum, or an error-squared sum
-
   import ev._
 
   class LaneOutput extends Bundle {
@@ -56,42 +57,90 @@ class AccumulationLanes[T <: Data](num_stats: Int, acc_t: T, n_lanes: Int, laten
     val busy = Output(Bool())
   })
 
-  val cmd = io.ins.bits.cmd
-  val mean = io.ins.bits.mean
-  val iexp_c = io.ins.bits.iexp_const
+  // -------------------------
+  // S0) 입력/상수 로컬 래치 (팬아웃 절감)
+  // -------------------------
+  val s0w = Wire(Valid(new Bundle {
+    val len = io.ins.bits.len.cloneType
+    val data = Vec(n_lanes, acc_t.cloneType)
+    val mean = acc_t.cloneType
+    val max  = acc_t.cloneType
+    val cmd  = NormCmd()
+    val stats_id = io.ins.bits.stats_id.cloneType
+    val iexp_const = new IExpConst(acc_t)
+  }))
+  s0w.valid := io.ins.valid
+  s0w.bits.len := io.ins.bits.len
+  s0w.bits.data := io.ins.bits.data
+  s0w.bits.mean := io.ins.bits.mean
+  s0w.bits.max  := io.ins.bits.max
+  s0w.bits.cmd  := io.ins.bits.cmd
+  s0w.bits.stats_id := io.ins.bits.stats_id
+  s0w.bits.iexp_const := io.ins.bits.iexp_const
+  val s0 = Pipe(s0w, 1) // ★ 1단: 상수/메타 로컬 복제
 
-  val data = io.ins.bits.data.zipWithIndex.map { case (d, i) =>
-    val iexp_result = iexp(d - io.ins.bits.max, iexp_c.qln2, iexp_c.qln2_inv, iexp_c.qb, iexp_c.qc)
-    Mux(i.U < io.ins.bits.len,
-      MuxCase(d, Seq(
-        (cmd === NormCmd.VARIANCE || cmd === NormCmd.INV_STDDEV) -> (d-mean)*(d-mean),
-        (cmd === NormCmd.SUM_EXP || cmd === NormCmd.INV_SUM_EXP) ->
-          iexp_result //iexp(d - io.ins.bits.max, iexp_c.qln2, iexp_c.qln2_inv, iexp_c.qb, iexp_c.qc)
-      )).withWidthOf(acc_t),
-      d.zero)
-  }
+  // -------------------------
+  // S1) 요소별 변환 (iexp, (d-mean)^2, etc.)
+  // -------------------------
+  val s1w = Wire(Valid(new Bundle {
+    val mapped = Vec(n_lanes, acc_t.cloneType)
+    val stats_id = io.ins.bits.stats_id.cloneType
+  }))
+  s1w.valid := s0.valid
+  s1w.bits.stats_id := s0.bits.stats_id
+  s1w.bits.mapped := VecInit(s0.bits.data.zipWithIndex.map { case (d, i) =>
+    val doUse = i.U < s0.bits.len
+    val iexp_c = s0.bits.iexp_const
+    val iexp_result = iexp(d - s0.bits.max, iexp_c.qln2, iexp_c.qln2_inv, iexp_c.qb, iexp_c.qc)
+    val transformed = MuxCase(d, Seq(
+      (s0.bits.cmd === NormCmd.VARIANCE || s0.bits.cmd === NormCmd.INV_STDDEV) -> ((d - s0.bits.mean) * (d - s0.bits.mean)).withWidthOf(acc_t),
+      (s0.bits.cmd === NormCmd.SUM_EXP || s0.bits.cmd === NormCmd.INV_SUM_EXP) -> iexp_result.withWidthOf(acc_t)
+    )).withWidthOf(acc_t)
+    Mux(doUse, transformed, d.zero)
+  })
+  val s1 = Pipe(s1w, 1) // ★ 1단: 무거운 per-lane 연산 뒤를 절단
 
-  val result = data.reduce(_ + _)
+  // -------------------------
+  // S2) 부분합(Adder tree) 1단계
+  // -------------------------
+  def groupReduce4(xs: Seq[T]): Seq[T] = xs.grouped(4).map(_.reduce(_ + _)).toSeq
+  val lvl1 = groupReduce4(s1.bits.mapped)
+  val s2w = Wire(Valid(new Bundle {
+    val partial = Vec(lvl1.length, acc_t.cloneType)
+    val stats_id = io.ins.bits.stats_id.cloneType
+  }))
+  s2w.valid := s1.valid
+  s2w.bits.stats_id := s1.bits.stats_id
+  s2w.bits.partial := VecInit(lvl1)
+  val s2 = Pipe(s2w, 1) // ★ 1단: adder-tree 중간 절단
 
-  val pipe = Module(new Pipeline[LaneOutput](new LaneOutput, latency)())
+  // -------------------------
+  // S3) 부분합(Adder tree) 2단계 + 최종
+  //    (필요시 한 번 더 groupReduce4 + Pipe 추가하세요)
+  // -------------------------
+  val lvl2 = groupReduce4(s2.bits.partial)
+  val finalSum =
+    if (lvl2.length == 1) lvl2.head
+    else lvl2.reduce(_ + _)
 
-  pipe.io.in.valid := io.ins.valid
-  // io.ins.ready := pipe.io.in.ready
-  pipe.io.in.bits.result := result
-  pipe.io.in.bits.stats_id := io.ins.bits.stats_id
+  // 최종 파이프 (외부 파라미터 latency에서 우리가 넣은 3단 만큼 보정)
+  val extraStages = 3 // s0, s1, s2
+  val pipe = Module(new Pipeline[LaneOutput](new LaneOutput, math.max(0, latency - extraStages))())
+
+  pipe.io.in.valid := s2.valid
+  pipe.io.in.bits.result := finalSum
+  pipe.io.in.bits.stats_id := s2.bits.stats_id
 
   io.out.valid := pipe.io.out.valid
+  io.out.bits  := pipe.io.out.bits
   pipe.io.out.ready := true.B
-  // pipe.io.out.ready := io.out.ready
-  io.out.bits := pipe.io.out.bits
 
   io.busy := pipe.io.busy
 }
 
+
 class MaxLanes[T <: Data](num_stats: Int, acc_t: T, n_lanes: Int, latency: Int)(implicit ev: Arithmetic[T])
   extends Module {
-  // Each lane computes a sum, or an error-squared sum
-
   import ev._
 
   class LaneOutput extends Bundle {
@@ -111,36 +160,173 @@ class MaxLanes[T <: Data](num_stats: Int, acc_t: T, n_lanes: Int, latency: Int)(
     val busy = Output(Bool())
   })
 
-  val data = io.ins.bits.data.zipWithIndex.map { case (d, i) =>
-    Mux(i.U < io.ins.bits.len, d.withWidthOf(acc_t), d.minimum)
-  }
+  // S0) 입력 래치
+  val s0w = Wire(Valid(new Bundle {
+    val len = io.ins.bits.len.cloneType
+    val data = Vec(n_lanes, acc_t.cloneType)
+    val stats_id = io.ins.bits.stats_id.cloneType
+  }))
+  s0w.valid := io.ins.valid
+  s0w.bits := io.ins.bits
+  val s0 = Pipe(s0w, 1)
 
-  def treeMax(x: Seq[T]): T = {
-    if (x.length == 1) {
-      x.head
-    } else {
-      val a = treeMax(x.slice(0, x.length / 2)) // ayy slice
-      val b = treeMax(x.slice(x.length / 2, x.length))
-      Mux(a > b, a, b)
-    }
-  }
+  // S1) 마스킹 적용
+  val s1w = Wire(Valid(new Bundle {
+    val masked = Vec(n_lanes, acc_t.cloneType)
+    val stats_id = io.ins.bits.stats_id.cloneType
+  }))
+  s1w.valid := s0.valid
+  s1w.bits.stats_id := s0.bits.stats_id
+  s1w.bits.masked := VecInit(s0.bits.data.zipWithIndex.map { case (d, i) =>
+    Mux(i.U < s0.bits.len, d.withWidthOf(acc_t), d.minimum)
+  })
+  val s1 = Pipe(s1w, 1)
 
-  val result = treeMax(data)
+  // S2) 부분-최대 (group-of-4) + 파이프
+  def groupMax4(xs: Seq[T]): Seq[T] = xs.grouped(4).map(_.reduce((a,b) => Mux(a > b, a, b))).toSeq
+  val lvl1 = groupMax4(s1.bits.masked)
+  val s2w = Wire(Valid(new Bundle {
+    val partial = Vec(lvl1.length, acc_t.cloneType)
+    val stats_id = io.ins.bits.stats_id.cloneType
+  }))
+  s2w.valid := s1.valid
+  s2w.bits.stats_id := s1.bits.stats_id
+  s2w.bits.partial := VecInit(lvl1)
+  val s2 = Pipe(s2w, 1)
 
-  val pipe = Module(new Pipeline[LaneOutput](new LaneOutput, latency)())
+  // S3) 최종 최대
+  val lvl2 = groupMax4(s2.bits.partial)
+  val finalMax = if (lvl2.length == 1) lvl2.head else lvl2.reduce((a,b) => Mux(a > b, a, b))
 
-  pipe.io.in.valid := io.ins.valid
-  // io.ins.ready := pipe.io.in.ready
-  pipe.io.in.bits.result := result
-  pipe.io.in.bits.stats_id := io.ins.bits.stats_id
+  val extraStages = 3
+  val pipe = Module(new Pipeline[LaneOutput](new LaneOutput, math.max(0, latency - extraStages))())
+  pipe.io.in.valid := s2.valid
+  pipe.io.in.bits.result := finalMax
+  pipe.io.in.bits.stats_id := s2.bits.stats_id
 
   io.out.valid := pipe.io.out.valid
+  io.out.bits  := pipe.io.out.bits
   pipe.io.out.ready := true.B
-  // pipe.io.out.ready := io.out.ready
-  io.out.bits := pipe.io.out.bits
 
   io.busy := pipe.io.busy
 }
+
+
+// Original version
+
+// class AccumulationLanes[T <: Data](num_stats: Int, acc_t: T, n_lanes: Int, latency: Int)(implicit ev: Arithmetic[T])
+//   extends Module {
+//   // Each lane computes a sum, or an error-squared sum
+
+//   import ev._
+
+//   class LaneOutput extends Bundle {
+//     val result = acc_t.cloneType
+//     val stats_id = UInt(log2Up(num_stats).W)
+//   }
+
+//   val io = IO(new Bundle {
+//     val ins = Flipped(Valid(new Bundle {
+//       val len = UInt(log2Up(n_lanes+1).W)
+//       val data = Vec(n_lanes, acc_t)
+//       val mean = acc_t.cloneType
+//       val max = acc_t.cloneType
+//       val iexp_const = new IExpConst(acc_t)
+//       val cmd = NormCmd()
+//       val stats_id = UInt(log2Up(num_stats).W)
+//     }))
+
+//     val out = Valid(new LaneOutput)
+
+//     val busy = Output(Bool())
+//   })
+
+//   val cmd = io.ins.bits.cmd
+//   val mean = io.ins.bits.mean
+//   val iexp_c = io.ins.bits.iexp_const
+
+//   val data = io.ins.bits.data.zipWithIndex.map { case (d, i) =>
+//     val iexp_result = iexp(d - io.ins.bits.max, iexp_c.qln2, iexp_c.qln2_inv, iexp_c.qb, iexp_c.qc)
+//     Mux(i.U < io.ins.bits.len,
+//       MuxCase(d, Seq(
+//         (cmd === NormCmd.VARIANCE || cmd === NormCmd.INV_STDDEV) -> (d-mean)*(d-mean),
+//         (cmd === NormCmd.SUM_EXP || cmd === NormCmd.INV_SUM_EXP) ->
+//           iexp_result //iexp(d - io.ins.bits.max, iexp_c.qln2, iexp_c.qln2_inv, iexp_c.qb, iexp_c.qc)
+//       )).withWidthOf(acc_t),
+//       d.zero)
+//   }
+
+//   val result = data.reduce(_ + _)
+
+//   val pipe = Module(new Pipeline[LaneOutput](new LaneOutput, latency)())
+
+//   pipe.io.in.valid := io.ins.valid
+//   // io.ins.ready := pipe.io.in.ready
+//   pipe.io.in.bits.result := result
+//   pipe.io.in.bits.stats_id := io.ins.bits.stats_id
+
+//   io.out.valid := pipe.io.out.valid
+//   pipe.io.out.ready := true.B
+//   // pipe.io.out.ready := io.out.ready
+//   io.out.bits := pipe.io.out.bits
+
+//   io.busy := pipe.io.busy
+// }
+
+// class MaxLanes[T <: Data](num_stats: Int, acc_t: T, n_lanes: Int, latency: Int)(implicit ev: Arithmetic[T])
+//   extends Module {
+//   // Each lane computes a sum, or an error-squared sum
+
+//   import ev._
+
+//   class LaneOutput extends Bundle {
+//     val result = acc_t.cloneType
+//     val stats_id = UInt(log2Up(num_stats).W)
+//   }
+
+//   val io = IO(new Bundle {
+//     val ins = Flipped(Valid(new Bundle {
+//       val len = UInt(log2Up(n_lanes + 1).W)
+//       val data = Vec(n_lanes, acc_t)
+//       val stats_id = UInt(log2Up(num_stats).W)
+//     }))
+
+//     val out = Valid(new LaneOutput)
+
+//     val busy = Output(Bool())
+//   })
+
+//   val data = io.ins.bits.data.zipWithIndex.map { case (d, i) =>
+//     Mux(i.U < io.ins.bits.len, d.withWidthOf(acc_t), d.minimum)
+//   }
+
+//   def treeMax(x: Seq[T]): T = {
+//     if (x.length == 1) {
+//       x.head
+//     } else {
+//       val a = treeMax(x.slice(0, x.length / 2)) // ayy slice
+//       val b = treeMax(x.slice(x.length / 2, x.length))
+//       Mux(a > b, a, b)
+//     }
+//   }
+
+//   val result = treeMax(data)
+
+//   val pipe = Module(new Pipeline[LaneOutput](new LaneOutput, latency)())
+
+//   pipe.io.in.valid := io.ins.valid
+//   // io.ins.ready := pipe.io.in.ready
+//   pipe.io.in.bits.result := result
+//   pipe.io.in.bits.stats_id := io.ins.bits.stats_id
+
+//   io.out.valid := pipe.io.out.valid
+//   pipe.io.out.ready := true.B
+//   // pipe.io.out.ready := io.out.ready
+//   io.out.bits := pipe.io.out.bits
+
+//   io.busy := pipe.io.busy
+// }
+
 
 class IntSqrt(width: Int) extends Module {
   val N = (width + 1) >> 1
@@ -315,6 +501,45 @@ class Normalizer[T <: Data, U <: Data](max_len: Int, num_reduce_lanes: Int, num_
   io.out.bits.max := stats(out_stats_id).max
   io.out.bits.inv_stddev := stats(out_stats_id).inv_stddev.asTypeOf(scale_t)
   io.out.bits.inv_sum_exp := stats(out_stats_id).inv_sum_exp.asTypeOf(scale_t)
+/////////////////////////////////////////////////////////////////////////
+
+  // // 1) one-hot 선택 (콤비)
+  // val out_sel_oh   = VecInit(stats.map(_.state === output))
+  // val out_valid_pre = out_sel_oh.asUInt.orR
+  // val out_id_pre    = OHToUInt(out_sel_oh)
+
+  // val out_bits_pre = Wire(new NormalizedOutput(fullDataType, scale_t))
+  // out_bits_pre.acc_read_resp := Mux1H(out_sel_oh, stats.map(_.req.acc_read_resp))
+  // out_bits_pre.mean          := Mux1H(out_sel_oh, stats.map(_.mean))
+  // out_bits_pre.max           := Mux1H(out_sel_oh, stats.map(_.max))
+  // out_bits_pre.inv_stddev    := Mux1H(out_sel_oh, stats.map(_.inv_stddev)).asTypeOf(scale_t)
+  // out_bits_pre.inv_sum_exp   := Mux1H(out_sel_oh, stats.map(_.inv_sum_exp)).asTypeOf(scale_t)
+
+  // // 2) 데이터 + id를 한 번에 담는 Bundle
+  // class OutPack extends Bundle {
+  //   val bits = new NormalizedOutput(fullDataType, scale_t)
+  //   val id   = UInt(log2Ceil(num_stats).W)
+  // }
+
+  // // 3) 1-딥 fall-through(=flow) + pipe 큐
+  // val out_q = Module(new Queue(new OutPack, 1, flow = true, pipe = true))
+
+  // // enq
+  // out_q.io.enq.valid      := out_valid_pre
+  // out_q.io.enq.bits.bits  := out_bits_pre
+  // out_q.io.enq.bits.id    := out_id_pre
+
+  // // deq → 외부 io.out
+  // io.out.valid            := out_q.io.deq.valid
+  // io.out.bits             := out_q.io.deq.bits.bits
+  // out_q.io.deq.ready      := io.out.ready
+
+  // // FSM 완료 판정용 id
+  // val out_id_inflight     = out_q.io.deq.bits.id
+  // // when (io.out.fire) { ... out_id_inflight 사용 ... }
+
+
+//////////////////////////////////////////////////////////////////////////////
 
   // Lanes and functional units
   val lanes = Module(new AccumulationLanes(num_stats, acc_t, n_lanes, latency))
@@ -646,6 +871,8 @@ class Normalizer[T <: Data, U <: Data](max_len: Int, num_reduce_lanes: Int, num_
     }.elsewhen(state === output) {
       next_state := Mux(io.out.fire && out_stats_id === id.U, idle, state)
       done := io.out.fire && out_stats_id === id.U
+      // next_state := Mux(io.out.fire && out_id_inflight === id.U, idle, state)
+      // done       := io.out.fire && out_id_inflight === id.U
     }.elsewhen(state === get_max) {
       val is_last_lane_input = stat.vec_groups_left === 0.U ||
         (stat.vec_groups_left === 1.U &&

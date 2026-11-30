@@ -145,6 +145,7 @@ class LoopConvLdBias(block_size: Int, coreMaxAddrBits: Int, large_iterator_bitwi
   val config_cmd_rs1 = Wire(config_mvin_rs1_t.cloneType)
   config_cmd_rs1 := DontCare
   config_cmd_rs1.scale := MVIN_SCALE_IDENTITY
+  config_cmd_rs1.is_fp_mvin := false.B   // bias mvin is never fp32-quantized
   config_cmd_rs1.stride := req.derived_params.bias_spad_stride
   config_cmd_rs1.pixel_repeats := 1.U
   config_cmd_rs1.state_id := 2.U
@@ -229,6 +230,8 @@ class LoopConvLdInputReq(val coreMaxAddrBits: Int, val large_iterator_bitwidth: 
   val max_pixels_per_row = UInt(small_iterator_bitwidth.W)
   val input_dilated = Bool()
   val trans_input_3120 = Bool()
+  val input_fp32 = Bool()          // input is fp32 in DRAM -> int8 quantize on mvin (is_fp_mvin)
+  val input_scale = UInt(32.W)     // fp32 mvin scale: int8 = clamp(round(fp32 * input_scale))
   val loop_id = UInt(log2Up(concurrent_loops).W)
 }
 
@@ -263,8 +266,13 @@ class LoopConvLdInput(block_size: Int, coreMaxAddrBits: Int, large_iterator_bitw
   def undilated(x: UInt): UInt = (x +& req.input_dilated) >> req.input_dilated
 
   // Derived parameters
-  val max_ichs_per_mvin = Mux(ichs < (max_block_len * block_size).U, ichs, (max_block_len * block_size).U).zext
-  val max_batches_per_mvin = Mux(batches < (max_block_len * block_size).U, batches, (max_block_len * block_size).U).zext
+  // fp32 input mvin reads acc-width (4B/elem) from DRAM but writes the NARROW int8 spad; the
+  // multi-block DMA path miscounts that hybrid (bytesRead over-credits the cmd_tracker -> assert).
+  // Force single-block (<= block_size channels) mvins for fp32 input; a >block_size-channel conv
+  // just issues more single-block fp mvins (each verified correct). int8 keeps multi-block.
+  val mvin_blk_cap = Mux(req.input_fp32, block_size.U, (max_block_len * block_size).U)
+  val max_ichs_per_mvin = Mux(ichs < mvin_blk_cap, ichs, mvin_blk_cap).zext
+  val max_batches_per_mvin = Mux(batches < mvin_blk_cap, batches, mvin_blk_cap).zext
   val max_chs_per_mvin = Mux(req.trans_input_3120, max_batches_per_mvin, max_ichs_per_mvin)
 
   // Iterators
@@ -278,11 +286,13 @@ class LoopConvLdInput(block_size: Int, coreMaxAddrBits: Int, large_iterator_bitw
   val icol_padded = icol +& undilated(lpad).zext
   val is_zeros = irow < 0.S || irow >= irows_unpadded.zext || icol < 0.S || icol >= icols_unpadded.zext
 
-  val dram_stride = Mux(req.trans_input_3120, batch_size * (input_w/8).U, in_stride * (input_w/8).U)
+  // fp32 input mvin (is_fp_mvin): DRAM element is 4 B; int8 uses input_w/8 = 1 B.
+  val in_elem_bytes = Mux(req.input_fp32, 4.U, (input_w/8).U)
+  val dram_stride = Mux(req.trans_input_3120, batch_size * in_elem_bytes, in_stride * in_elem_bytes)
 
   // Addresses
-  val dram_offset = Mux(req.trans_input_3120, (((ich * in_col_dim * in_row_dim +& irow*in_col_dim +& icol) * batches +& b) * (input_w/8).U).asUInt,
-    (((b * in_row_dim * in_col_dim +& irow*in_col_dim +& icol) * in_stride +& ich) * (input_w/8).U).asUInt)
+  val dram_offset = Mux(req.trans_input_3120, (((ich * in_col_dim * in_row_dim +& irow*in_col_dim +& icol) * batches +& b) * in_elem_bytes).asUInt,
+    (((b * in_row_dim * in_col_dim +& irow*in_col_dim +& icol) * in_stride +& ich) * in_elem_bytes).asUInt)
   val dram_addr = Mux(is_zeros, 0.U, req.dram_addr + LoopConv.castDramOffset(dram_offset))
   val spad_addr = Mux(req.trans_input_3120,
     // To prevent Verilator errors, we replace some "/ block_size.U" calls here with ">> log2Up(block_size)"
@@ -318,7 +328,8 @@ class LoopConvLdInput(block_size: Int, coreMaxAddrBits: Int, large_iterator_bitw
 
   val config_cmd_rs1 = Wire(config_mvin_rs1_t.cloneType)
   config_cmd_rs1 := DontCare
-  config_cmd_rs1.scale := MVIN_SCALE_IDENTITY
+  config_cmd_rs1.scale := req.input_scale       // input mvin scale (matmul-symmetric); default IDENTITY. int8: VectorScalarMultiplier, fp32: FpMvinScaler
+  config_cmd_rs1.is_fp_mvin := req.input_fp32   // fp32 DRAM -> int8 quantize on mvin
   config_cmd_rs1.stride := input_spad_stride
   config_cmd_rs1.pixel_repeats := req.max_pixels_per_row
   config_cmd_rs1.state_id := 0.U
@@ -500,6 +511,7 @@ class LoopConvLdWeight(block_size: Int, coreMaxAddrBits: Int, large_iterator_bit
   val config_cmd_rs1 = Wire(config_mvin_rs1_t.cloneType)
   config_cmd_rs1 := DontCare
   config_cmd_rs1.scale := MVIN_SCALE_IDENTITY
+  config_cmd_rs1.is_fp_mvin := false.B   // weight mvin is never fp32-quantized
   config_cmd_rs1.stride := req.derived_params.weight_spad_stride
   config_cmd_rs1.pixel_repeats := 1.U
   config_cmd_rs1.state_id := 1.U
@@ -847,10 +859,18 @@ class LoopConvStReq(val coreMaxAddrBits: Int, val large_iterator_bitwidth: Int, 
   val no_pool = Bool()
   val activation = UInt(2.W) // TODO magic number
   val trans_output_1203 = Bool()
+  val full_c = Bool() // output the raw full-width (acc_t, e.g. int32) C instead of narrowed elem_t
+  val scale_buf_id_base = UInt(GemminiISA.SCALE_BUF_ID_W.W)   // disjoint scale_buf slot base for this channel-tile's mvouts
+  val per_channel_scale = Bool()   // per-channel output scale enabled (scale_dram_addr != 0); pre/post-pool configs must re-assert it
+  val out_oaf = Bool()             // pooled fp32 out: re-assert CONFIG_ST output_as_float in pre/post_pool_config
+  val out_is_fp = Bool()           // pooled fp32 out: re-assert CONFIG_ST is_fp in pre/post_pool_config
+  // Which resident PWL coefficient set the pooled mvouts use. Same clobber hazard as the
+  // fields above: pre/post_pool_config re-latch ALL of StoreController's config state.
+  val pwl_set_id = UInt(GemminiISA.PWL_SET_W.W)
   val loop_id = UInt(log2Up(concurrent_loops).W)
 }
 
-class LoopConvSt(block_size: Int, coreMaxAddrBits: Int, large_iterator_bitwidth: Int, small_iterator_bitwidth: Int, tiny_iterator_bitwidth: Int, max_acc_addr: Int, input_w: Int, concurrent_loops: Int, latency: Int, config_mvout_rs2_t: ConfigMvoutRs2, mvout_rs2_t: MvoutRs2)(implicit p: Parameters) extends Module {
+class LoopConvSt(block_size: Int, coreMaxAddrBits: Int, large_iterator_bitwidth: Int, small_iterator_bitwidth: Int, tiny_iterator_bitwidth: Int, max_acc_addr: Int, input_w: Int, acc_w: Int, concurrent_loops: Int, latency: Int, config_mvout_rs2_t: ConfigMvoutRs2, mvout_rs2_t: MvoutRs2)(implicit p: Parameters) extends Module {
   val ACC_SCALE_NO_CHANGE = ~(0.U(32.W)) // TODO get this from ISA description somehow
 
   val io = IO(new Bundle {
@@ -887,14 +907,18 @@ class LoopConvSt(block_size: Int, coreMaxAddrBits: Int, large_iterator_bitwidth:
   val ocol = Reg(UInt(small_iterator_bitwidth.W))
   val och = Reg(UInt(large_iterator_bitwidth.W))
 
-  // Addresses
+  // Addresses. full_c (raw acc output) makes each output element acc_w bytes
+  // (vs input_w for the normal narrowed output), so the tile base offset scales
+  // by acc_w/8 instead. The matching DRAM row stride is set by SW (config_st).
+  val out_elem_bytes = Mux(req.full_c, (acc_w/8).U, (input_w/8).U)
   val dram_offset = Mux(req.trans_output_1203,
-    ((orow*out_col_dim*batch_size +& ocol*batch_size +& b) * out_channels +& och) * (input_w/8).U,
-    ((b*out_row_dim*out_col_dim +& orow*out_col_dim +& ocol) * out_stride +& och) * (input_w/8).U)
+    ((orow*out_col_dim*batch_size +& ocol*batch_size +& b) * out_channels +& och) * out_elem_bytes,
+    ((b*out_row_dim*out_col_dim +& orow*out_col_dim +& ocol) * out_stride +& och) * out_elem_bytes)
   val dram_addr = req.dram_addr + LoopConv.castDramOffset(dram_offset)
   val spad_addr = acc_addr_start +& (och / block_size.U(och.getWidth.W)) * batches * orows * ocols +& b * orows * ocols +& orow * ocols +& ocol
 
-  val pool_dram_addr = req.dram_addr + ((b * pool_out_col_dim * pool_out_row_dim) * out_stride + och) * (input_w/8).U
+  // pooled path: same element-size scaling as the non-pooled path (fp32/full_c out = 4B)
+  val pool_dram_addr = req.dram_addr + ((b * pool_out_col_dim * pool_out_row_dim) * out_stride + och) * out_elem_bytes
   val pool_spad_addr = acc_addr_start +& (och / block_size.U(och.getWidth.W)) * batches * orows * ocols +& b * orows * ocols
 
   // Sizes
@@ -913,6 +937,7 @@ class LoopConvSt(block_size: Int, coreMaxAddrBits: Int, large_iterator_bitwidth:
     val is_pool = Bool()
     val I = UInt()
     val J = UInt()
+    val scale_buf_id = UInt(GemminiISA.SCALE_BUF_ID_W.W)   // resident per-channel scale slot (och/DIM) for this mvout
   }
   val command_p = Module(new Pipeline[RoCCCommandWithAddr](new RoCCCommandWithAddr, latency)())
   // Commands
@@ -937,13 +962,25 @@ class LoopConvSt(block_size: Int, coreMaxAddrBits: Int, large_iterator_bitwidth:
   pre_pool_config_cmd_rs1.pool_size := pool_size
   pre_pool_config_cmd_rs1.pool_stride := pool_stride
   pre_pool_config_cmd_rs1.activation := req.activation
+  // This internally-generated CONFIG_ST re-latches ALL of StoreController's config
+  // state, so any field left DontCare (-> 0) CLOBBERS what SW's config_st set.
+  // per_channel_scale in particular must be re-asserted or pooled mvouts silently
+  // fall back to the scalar acc_scale (wrong per-channel requant values).
+  pre_pool_config_cmd_rs1.per_channel_scale := req.per_channel_scale
+  // Conv has no per-row (I axis) concept -- its I axis is spatial, not per-sample -- so this
+  // is explicitly false rather than DontCare. pwl_set_id must be carried through or a conv
+  // silently resets the PWL set that software selected.
+  pre_pool_config_cmd_rs1.per_row_scale := false.B
+  pre_pool_config_cmd_rs1.pwl_set_id := req.pwl_set_id
+  pre_pool_config_cmd_rs1.is_fp := req.out_is_fp           // fp32 pooling: re-assert SW-set flags
+  pre_pool_config_cmd_rs1.output_as_float := req.out_oaf   // (0 for the int8 pooling path)
   pre_pool_config_cmd_rs1.cmd_type := CONFIG_STORE
   pre_pool_config_cmd.rs1 := pre_pool_config_cmd_rs1.asUInt
 
   val pre_pool_config_cmd_rs2 = Wire(config_mvout_rs2_t.cloneType)
   pre_pool_config_cmd_rs2 := DontCare
   pre_pool_config_cmd_rs2.acc_scale := ACC_SCALE_NO_CHANGE
-  pre_pool_config_cmd_rs2.stride := out_stride * (input_w / 8).U
+  pre_pool_config_cmd_rs2.stride := out_stride * out_elem_bytes
   pre_pool_config_cmd.rs2 := pre_pool_config_cmd_rs2.asUInt
 
   val post_pool_config_cmd = Wire(new RoCCCommand)
@@ -953,13 +990,20 @@ class LoopConvSt(block_size: Int, coreMaxAddrBits: Int, large_iterator_bitwidth:
   val post_pool_config_cmd_rs1 = Wire(new ConfigMvoutRs1)
   post_pool_config_cmd_rs1 := DontCare
   post_pool_config_cmd_rs1.activation := req.activation
+  // Same clobber hazard as pre_pool_config: keep the SW-visible per-channel enable
+  // intact for any mvouts issued after this loop (SW believes it is still set).
+  post_pool_config_cmd_rs1.per_channel_scale := req.per_channel_scale
+  post_pool_config_cmd_rs1.per_row_scale := false.B
+  post_pool_config_cmd_rs1.pwl_set_id := req.pwl_set_id
+  post_pool_config_cmd_rs1.is_fp := req.out_is_fp
+  post_pool_config_cmd_rs1.output_as_float := req.out_oaf
   post_pool_config_cmd_rs1.cmd_type := CONFIG_STORE
   post_pool_config_cmd.rs1 := post_pool_config_cmd_rs1.asUInt
 
   val post_pool_config_cmd_rs2 = Wire(config_mvout_rs2_t.cloneType)
   post_pool_config_cmd_rs2 := DontCare
   post_pool_config_cmd_rs2.acc_scale := ACC_SCALE_NO_CHANGE
-  post_pool_config_cmd_rs2.stride := out_stride * (input_w / 8).U
+  post_pool_config_cmd_rs2.stride := out_stride * out_elem_bytes
   post_pool_config_cmd.rs2 := post_pool_config_cmd_rs2.asUInt
 
   val pool_cmd = Wire(new RoCCCommand)
@@ -974,6 +1018,7 @@ class LoopConvSt(block_size: Int, coreMaxAddrBits: Int, large_iterator_bitwidth:
   io.loop_id := req.loop_id
 
   command_p.io.in.valid := state =/= idle && !skip && io.ex_completed
+
   command_p.io.in.bits.cmd := MuxLookup(state.asUInt, mvout_cmd)(Seq(
     pre_pool_config.asUInt -> pre_pool_config_cmd,
     pool.asUInt -> pool_cmd,
@@ -987,6 +1032,7 @@ class LoopConvSt(block_size: Int, coreMaxAddrBits: Int, large_iterator_bitwidth:
   command_p.io.in.bits.channels := channels
   command_p.io.in.bits.I := I
   command_p.io.in.bits.J := J
+  command_p.io.in.bits.scale_buf_id := req.scale_buf_id_base + (och >> log2Ceil(block_size))   // disjoint slot: tile base + tile-local channel-block
 
   command_p.io.out.ready := io.cmd.ready && !io.rob_overloaded
   io.cmd.valid := command_p.io.out.valid && !io.rob_overloaded
@@ -997,7 +1043,8 @@ class LoopConvSt(block_size: Int, coreMaxAddrBits: Int, large_iterator_bitwidth:
       val pool_mvout_cmd_rs2 = Wire(mvout_rs2_t.cloneType)
       pool_mvout_cmd_rs2 := DontCare
       pool_mvout_cmd_rs2.num_cols := o.channels
-      pool_mvout_cmd_rs2.local_addr := cast_to_acc_addr(pool_mvout_cmd_rs2.local_addr, o.pool_spad_addr, accumulate = false.B, read_full = false.B)
+      pool_mvout_cmd_rs2.scale_buf_id := o.scale_buf_id   // resident slot for this channel-block
+      pool_mvout_cmd_rs2.local_addr := cast_to_acc_addr(pool_mvout_cmd_rs2.local_addr, o.pool_spad_addr, accumulate = false.B, read_full = req.full_c)
 
       io.cmd.bits.rs1 := o.pool_dram_addr
       io.cmd.bits.rs2 := pool_mvout_cmd_rs2.asUInt
@@ -1006,12 +1053,14 @@ class LoopConvSt(block_size: Int, coreMaxAddrBits: Int, large_iterator_bitwidth:
       mvout_cmd_rs2 := DontCare
       mvout_cmd_rs2.num_rows := o.I.asUInt
       mvout_cmd_rs2.num_cols := o.J.asUInt
-      mvout_cmd_rs2.local_addr := cast_to_acc_addr(mvout_cmd_rs2.local_addr, o.spad_addr, accumulate = false.B, read_full = false.B)
+      mvout_cmd_rs2.scale_buf_id := o.scale_buf_id   // resident slot for this channel-block
+      mvout_cmd_rs2.local_addr := cast_to_acc_addr(mvout_cmd_rs2.local_addr, o.spad_addr, accumulate = false.B, read_full = req.full_c)
 
       io.cmd.bits.rs1 := o.dram_addr
       io.cmd.bits.rs2 := mvout_cmd_rs2.asUInt
     }
   }
+
 
   // Sending outputs
   when (skip) {
@@ -1066,6 +1115,13 @@ class LoopConvState(val block_size: Int, val large_iterator_bitwidth: Int, val s
   val weights_dram_addr = UInt(coreMaxAddrBits.W)
   val input_dram_addr = UInt(coreMaxAddrBits.W)
   val output_dram_addr = UInt(coreMaxAddrBits.W)
+  val scale_dram_addr = UInt(coreMaxAddrBits.W)   // per-channel output scale base (0 = disabled)
+  val scale_buf_id_base = UInt(GemminiISA.SCALE_BUF_ID_W.W)   // disjoint scale_buf slot base per channel-tile (= global poch / DIM)
+  // fp32-out flags for the pooled-mvout path: pre/post_pool_config must re-assert the
+  // SW-set CONFIG_ST output_as_float/is_fp bits (same clobber hazard as per_channel_scale)
+  val out_oaf = Bool()
+  val out_is_fp = Bool()
+  val pwl_set_id = UInt(GemminiISA.PWL_SET_W.W)
 
   val no_bias = Bool()
   val wrot180 = Bool()
@@ -1073,6 +1129,7 @@ class LoopConvState(val block_size: Int, val large_iterator_bitwidth: Int, val s
   val downsample = Bool()
   val input_dilated = Bool()
   val activation = UInt(2.W) // TODO magic number
+  val full_c = Bool() // output raw full-width (acc_t) C instead of narrowed elem_t
   val trans_output_1203 = Bool()
   val trans_weight_1203 = Bool()
   val trans_weight_0132 = Bool()
@@ -1083,6 +1140,9 @@ class LoopConvState(val block_size: Int, val large_iterator_bitwidth: Int, val s
   val a_ex_spad_id = UInt(2.W)
   val b_ex_spad_id = UInt(2.W)
 
+  val input_fp32 = Bool()          // fp32 input in DRAM -> int8 quantize on mvin (is_fp_mvin)
+  val input_scale = UInt(32.W)     // fp32 mvin scale routed into the input loader's config_cmd_rs1.scale
+
   val configured = Bool()
 
   val running = Bool()
@@ -1090,16 +1150,18 @@ class LoopConvState(val block_size: Int, val large_iterator_bitwidth: Int, val s
   val ld_bias_started = Bool()
   val ld_input_started = Bool()
   val ld_weights_started = Bool()
+  val ld_scale_started = Bool()
   val ex_started = Bool()
   val st_started = Bool()
 
   val ld_bias_completed = Bool()
   val ld_input_completed = Bool()
   val ld_weights_completed = Bool()
+  val ld_scale_completed = Bool()
   val ex_completed = Bool()
   val st_completed = Bool()
 
-  def all_completed(dummy: Int=0): Bool = ld_bias_completed && ld_input_completed && ld_weights_completed && ex_completed && st_completed
+  def all_completed(dummy: Int=0): Bool = ld_bias_completed && ld_input_completed && ld_weights_completed && ld_scale_completed && ex_completed && st_completed
 
   val a_addr_start = UInt(log2Up(max_addr).W)
   val b_addr_end = UInt(log2Up(max_addr+1).W)
@@ -1155,14 +1217,24 @@ class LoopConvState(val block_size: Int, val large_iterator_bitwidth: Int, val s
     ld_bias_started := false.B
     ld_input_started := false.B
     ld_weights_started := false.B
+    ld_scale_started := false.B
     ex_started := false.B
     st_started := false.B
 
     ld_bias_completed := false.B
     ld_input_completed := false.B
     ld_weights_completed := false.B
+    ld_scale_completed := false.B
     ex_completed := false.B
     st_completed := false.B
+
+    scale_dram_addr := 0.U   // per-channel scale disabled unless LOOP_CONV_WS_CONFIG_ADDR_SCALE sets it
+    out_oaf := false.B       // fp32-out pooled mvout disabled unless CONFIG_ADDR_SCALE sets it
+    out_is_fp := false.B
+    pwl_set_id := 0.U        // PWL set 0 unless CONFIG_ADDR_SCALE rs2[11:10] selects another
+    scale_buf_id_base := 0.U  // single-tile default (base 0); channel-tiled convs override per tile via config rs2
+    input_fp32 := false.B          // int8 input mvin unless LOOP_CONV_WS rs1(20) sets it
+    input_scale := 0x3f800000.U    // MVIN_SCALE_IDENTITY (1.0f) default: no scaling unless CONFIG_ADDR_SCALE sets it
   }
 }
 
@@ -1209,7 +1281,10 @@ class LoopConv (block_size: Int, coreMaxAddrBits: Int, reservation_station_size:
   val ld_input = Module(new LoopConvLdInput(block_size, coreMaxAddrBits, large_iterator_bitwidth, small_iterator_bitwidth, tiny_iterator_bitwidth, max_addr, input_w, max_block_len, concurrent_loops, latency, config_mvin_rs1_t, mvin_rs2_t))
   val ld_weights = Module(new LoopConvLdWeight(block_size, coreMaxAddrBits, large_iterator_bitwidth, small_iterator_bitwidth, tiny_iterator_bitwidth, max_addr, input_w, max_block_len, concurrent_loops, latency, config_mvin_rs1_t, mvin_rs2_t))
   val ex = Module(new LoopConvExecute(block_size, large_iterator_bitwidth, small_iterator_bitwidth, tiny_iterator_bitwidth, max_addr, max_acc_addr, concurrent_loops, latency, config_ex_rs1_t, preload_rs1_t, preload_rs2_t, compute_rs1_t, compute_rs2_t))
-  val st = Module(new LoopConvSt(block_size, coreMaxAddrBits, large_iterator_bitwidth, small_iterator_bitwidth, tiny_iterator_bitwidth, max_acc_addr, input_w, concurrent_loops, latency, config_mvout_rs2_t, mvout_rs2_t))
+  val st = Module(new LoopConvSt(block_size, coreMaxAddrBits, large_iterator_bitwidth, small_iterator_bitwidth, tiny_iterator_bitwidth, max_acc_addr, input_w, acc_w, concurrent_loops, latency, config_mvout_rs2_t, mvout_rs2_t))
+  // conv per-channel scale: RESIDENT scale_buf, one slot per channel-block. LdScale
+  // loads all ceil(out_channels/DIM) blocks up front; conv St indexes scale_buf(och/DIM).
+  val ld_scale = Module(new LoopMatmulLdScale(block_size, coreMaxAddrBits, small_iterator_bitwidth, concurrent_loops, mvin_rs2_t))
 
   // Create command queue
   val cmd = Queue(io.in)
@@ -1217,12 +1292,13 @@ class LoopConv (block_size: Int, coreMaxAddrBits: Int, reservation_station_size:
   io.busy := cmd.valid || loop_configured
 
   // Create arbiter
-  val arb = Module(new Arbiter(new RoCCCommand, 5))
+  val arb = Module(new Arbiter(new RoCCCommand, 6))
   arb.io.in(0) <> st.io.cmd
   arb.io.in(1) <> ex.io.cmd
   arb.io.in(2) <> ld_bias.io.cmd
   arb.io.in(3) <> ld_weights.io.cmd
   arb.io.in(4) <> ld_input.io.cmd
+  arb.io.in(5) <> ld_scale.io.cmd
   val unrolled_cmd = arb.io.out
 
   // Create reservation station utilization counters
@@ -1230,7 +1306,7 @@ class LoopConv (block_size: Int, coreMaxAddrBits: Int, reservation_station_size:
   val st_utilization = RegInit(0.U(log2Up(max_sts+1).W))
   val ex_utilization = RegInit(0.U(log2Up(max_exs+1).W))
 
-  ld_utilization := ld_utilization +& (ld_bias.io.cmd.fire || ld_weights.io.cmd.fire || ld_input.io.cmd.fire) -& io.ld_completed
+  ld_utilization := ld_utilization +& (ld_bias.io.cmd.fire || ld_weights.io.cmd.fire || ld_input.io.cmd.fire || ld_scale.io.cmd.fire) -& io.ld_completed
   st_utilization := st_utilization +& st.io.cmd.fire -& io.st_completed
   ex_utilization := ex_utilization +& ex.io.cmd.fire -& io.ex_completed
 
@@ -1240,14 +1316,21 @@ class LoopConv (block_size: Int, coreMaxAddrBits: Int, reservation_station_size:
 
   // Wire up unrolled command output
   val is_loop_run_cmd = cmd.bits.cmd.inst.funct === LOOP_CONV_WS
-  val is_loop_config_cmd = cmd.bits.cmd.inst.funct >= LOOP_CONV_WS_CONFIG_1 && cmd.bits.cmd.inst.funct <= LOOP_CONV_WS_CONFIG_6
+  val is_loop_config_cmd = (cmd.bits.cmd.inst.funct >= LOOP_CONV_WS_CONFIG_1 && cmd.bits.cmd.inst.funct <= LOOP_CONV_WS_CONFIG_6) ||
+    cmd.bits.cmd.inst.funct === LOOP_CONV_WS_CONFIG_ADDR_SCALE
   val is_loop_cmd = is_loop_run_cmd || is_loop_config_cmd
 
   io.out.bits.cmd := Mux(loop_configured, unrolled_cmd.bits, cmd.bits.cmd)
   io.out.bits.cmd.status := cmd.bits.cmd.status // TODO This is not guaranteed to be the correct fix! We must fix this
+  io.out.bits.cmd.satp := cmd.bits.cmd.satp
+  // Same head-of-queue snapshot as satp/status; see the LoopMatmul note --
+  // COMPLETE always passes through with itself at the head, so the bank used
+  // for IRQ accounting is always the COMPLETE's own.
+  io.out.bits.bank_id := cmd.bits.bank_id
   io.out.bits.rob_id := DontCare
   io.out.bits.from_matmul_fsm := Mux(loop_configured, false.B, cmd.bits.from_matmul_fsm)
   io.out.bits.from_conv_fsm := Mux(loop_configured, true.B, cmd.bits.from_conv_fsm)
+  io.out.bits.from_gemv_fsm := Mux(loop_configured, false.B, cmd.bits.from_gemv_fsm)
   io.out.valid := Mux(loop_configured, unrolled_cmd.valid, cmd.valid && !is_loop_config_cmd && !is_loop_run_cmd)
 
   cmd.ready := Mux(is_loop_cmd, !loop_being_configured.configured, !loop_configured && io.out.ready)
@@ -1266,6 +1349,7 @@ class LoopConv (block_size: Int, coreMaxAddrBits: Int, reservation_station_size:
   ld_bias.io.rob_overloaded := ld_utilization >= max_lds.U
   ld_input.io.rob_overloaded := ld_utilization >= max_lds.U
   ld_weights.io.rob_overloaded := ld_utilization >= max_lds.U
+  ld_scale.io.rob_overloaded := ld_utilization >= max_lds.U
   ex.io.rob_overloaded := ex_utilization >= max_exs.U
   st.io.rob_overloaded := st_utilization >= max_sts.U
 
@@ -1343,6 +1427,15 @@ class LoopConv (block_size: Int, coreMaxAddrBits: Int, reservation_station_size:
         loop_being_configured.input_dram_addr := cmd.bits.cmd.rs2
       }
 
+      is (LOOP_CONV_WS_CONFIG_ADDR_SCALE) {
+        loop_being_configured.scale_dram_addr := cmd.bits.cmd.rs1
+        loop_being_configured.scale_buf_id_base := cmd.bits.cmd.rs2   // disjoint scale_buf slot base (poch/DIM) for this channel-tile; low SCALE_BUF_ID_W bits
+        loop_being_configured.out_oaf := cmd.bits.cmd.rs2(8)          // pooled fp32 out: CONFIG_ST output_as_float
+        loop_being_configured.out_is_fp := cmd.bits.cmd.rs2(9)        // pooled fp32 out: CONFIG_ST is_fp
+        loop_being_configured.pwl_set_id := cmd.bits.cmd.rs2(11, 10)  // resident PWL coefficient set
+        loop_being_configured.input_scale := cmd.bits.cmd.rs2(63, 32) // fp32 input mvin scale packed in upper 32b
+      }
+
       is (LOOP_CONV_WS) {
         loop_being_configured.no_bias := cmd.bits.cmd.rs1(0)
 
@@ -1362,11 +1455,13 @@ class LoopConv (block_size: Int, coreMaxAddrBits: Int, reservation_station_size:
         loop_being_configured.trans_weight_0132 := has_training_convs.B && cmd.bits.cmd.rs1(4)
         loop_being_configured.trans_input_3120 := has_training_convs.B && cmd.bits.cmd.rs1(5)
         loop_being_configured.dw := has_dw_convs.B && cmd.bits.cmd.rs1(6)
+        loop_being_configured.full_c := cmd.bits.cmd.rs1(7) // output raw acc_t (int32) C
 
         loop_being_configured.no_pool := !has_max_pool.B || cmd.bits.cmd.rs2(0)
         loop_being_configured.activation := cmd.bits.cmd.rs2(4,3)
 
         loop_being_configured.downsample := cmd.bits.cmd.rs2(1)
+        loop_being_configured.input_fp32 := cmd.bits.cmd.rs1(20)   // fp32 input -> int8 quantize on mvin
 
         loop_being_configured.configured := true.B
 
@@ -1414,6 +1509,8 @@ class LoopConv (block_size: Int, coreMaxAddrBits: Int, reservation_station_size:
   ld_input.io.req.bits.max_pixels_per_row := loop_requesting_ld_input.max_pixels_per_row
   ld_input.io.req.bits.input_dilated := loop_requesting_ld_input.input_dilated
   ld_input.io.req.bits.trans_input_3120 := loop_requesting_ld_input.trans_input_3120
+  ld_input.io.req.bits.input_fp32 := loop_requesting_ld_input.input_fp32
+  ld_input.io.req.bits.input_scale := loop_requesting_ld_input.input_scale
   ld_input.io.req.bits.loop_id := loop_requesting_ld_input_id
 
   ld_input.io.req.valid := !loop_requesting_ld_input.ld_input_started && loop_requesting_ld_input.configured
@@ -1470,6 +1567,30 @@ class LoopConv (block_size: Int, coreMaxAddrBits: Int, reservation_station_size:
     }
   }
 
+  val loop_requesting_ld_scale_id = Mux(head_loop.ld_scale_started, tail_loop_id, head_loop_id)
+  val loop_requesting_ld_scale = loops(loop_requesting_ld_scale_id)
+  // number of channel-blocks for THIS channel-tile = ceil(ochs / DIM). ochs (=pochs) is
+  // the per-loop channel count; a conv that channel-tiles (out_channels > pochs) issues
+  // one loop per tile, and SW offsets scale_dram_addr by poch per tile (like output/bias),
+  // so LdScale must load only the tile's blocks from that offset base -- using out_channels
+  // here would over-read past the scale array (fault) and mis-fill the resident slots.
+  ld_scale.io.req.bits.max_j := (loop_requesting_ld_scale.inner_bounds.pochs +& (block_size - 1).U) >> log2Ceil(block_size)
+  ld_scale.io.req.bits.dram_addr := loop_requesting_ld_scale.scale_dram_addr
+  ld_scale.io.req.bits.scale_buf_id_base := loop_requesting_ld_scale.scale_buf_id_base
+  ld_scale.io.req.bits.loop_id := loop_requesting_ld_scale_id
+  // The multi channel-tile scale_buf reuse hazard is now tracked exactly by the
+  // ReservationStation: a mvout declares the scale_buf slot it snapshots (opb), so an ldScale
+  // refilling that slot waits for those mvouts (WAR) and a mvout waits for the ldScale that
+  // fills its slot (RAW). The old loop-level serialize gate (scale_buf_busy: block LdScale
+  // until the OTHER loop's stores fully drained) is therefore redundant -- and harmful: it
+  // gated LdScale on store drain while stores were themselves gated on ld_scale_completed,
+  // a cross-loop circular wait that could deadlock once ld/ex saturated the ROB.
+  ld_scale.io.req.valid := !loop_requesting_ld_scale.ld_scale_started && loop_requesting_ld_scale.configured
+  when (ld_scale.io.req.fire) {
+    loop_requesting_ld_scale.running := true.B
+    loop_requesting_ld_scale.ld_scale_started := true.B
+  }
+
   val loop_requesting_st_id = Mux(head_loop.st_started, tail_loop_id, head_loop_id)
   val loop_requesting_st = loops(loop_requesting_st_id)
   st.io.req.bits.outer_bounds := loop_requesting_st.outer_bounds
@@ -1479,10 +1600,16 @@ class LoopConv (block_size: Int, coreMaxAddrBits: Int, reservation_station_size:
   st.io.req.bits.dram_addr := loop_requesting_st.output_dram_addr
   st.io.req.bits.no_pool := loop_requesting_st.no_pool
   st.io.req.bits.activation := loop_requesting_st.activation
+  st.io.req.bits.full_c := loop_requesting_st.full_c
   st.io.req.bits.trans_output_1203 := loop_requesting_st.trans_output_1203
+  st.io.req.bits.scale_buf_id_base := loop_requesting_st.scale_buf_id_base
+  st.io.req.bits.per_channel_scale := loop_requesting_st.scale_dram_addr =/= 0.U
+  st.io.req.bits.out_oaf := loop_requesting_st.out_oaf
+  st.io.req.bits.out_is_fp := loop_requesting_st.out_is_fp
+  st.io.req.bits.pwl_set_id := loop_requesting_st.pwl_set_id
   st.io.req.bits.loop_id := loop_requesting_st_id
 
-  st.io.req.valid := !loop_requesting_st.st_started && loop_requesting_st.ex_started && loop_requesting_st.configured
+  st.io.req.valid := !loop_requesting_st.st_started && loop_requesting_st.ex_started && loop_requesting_st.ld_scale_completed && loop_requesting_st.configured
 
   when (st.io.req.fire) {
     loop_requesting_st.running := true.B
@@ -1504,6 +1631,10 @@ class LoopConv (block_size: Int, coreMaxAddrBits: Int, reservation_station_size:
 
   when (ld_weights.io.idle && loops(ld_weights.io.loop_id).running && loops(ld_weights.io.loop_id).ld_weights_started) {
     loops(ld_weights.io.loop_id).ld_weights_completed := true.B
+  }
+
+  when (ld_scale.io.idle && loops(ld_scale.io.loop_id).running && loops(ld_scale.io.loop_id).ld_scale_started) {
+    loops(ld_scale.io.loop_id).ld_scale_completed := true.B
   }
 
   when (ex.io.idle && loops(ex.io.loop_id).running && loops(ex.io.loop_id).ex_started) {

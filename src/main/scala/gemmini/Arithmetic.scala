@@ -6,6 +6,7 @@ package gemmini
 import chisel3._
 import chisel3.util._
 import hardfloat._
+import freechips.rocketchip.tile._
 
 // Bundles that represent the raw bits of custom datatypes
 case class Float(expWidth: Int, sigWidth: Int) extends Bundle {
@@ -373,8 +374,8 @@ object Arithmetic {
         val m2_rec_resized = m2_resizer.io.out
 
         // Perform multiply-add
-        val muladder = Module(new MulAddRecFN(self.expWidth, self.sigWidth))
-
+        val muladder = Module(new MulAddRecFNPipe(2, self.expWidth, self.sigWidth))
+        muladder.io.validin := true.B
         muladder.io.op := 0.U
         muladder.io.roundingMode := consts.round_near_even // consts.round_near_maxMag
         muladder.io.detectTininess := consts.tininess_afterRounding

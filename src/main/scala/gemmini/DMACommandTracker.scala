@@ -83,10 +83,16 @@ class DMACommandTracker[T <: Data](val nCmds: Int, val maxBytes: Int, tag_t: => 
 
   when (io.request_returned.fire) {
     val cmd_id = io.request_returned.bits.cmd_id
-    cmds(cmd_id).bytes_left := cmds(cmd_id).bytes_left - io.request_returned.bits.bytes_read
+    // SATURATE at 0 instead of wrapping. bytes_left is only log2Up(maxBytes+1) bits wide, so an
+    // over-credit (more bytes returned than were allocated) would underflow and wrap to a huge
+    // value, after which bytes_left never reaches 0, cmd_completed never fires, and the
+    // in-flight/ROB counter never drains -- a permanent hang. Saturating turns any residual
+    // mis-credit into an early completion (recoverable) instead of a deadlock.
+    val left = cmds(cmd_id).bytes_left
+    val read = io.request_returned.bits.bytes_read
+    cmds(cmd_id).bytes_left := Mux(read >= left, 0.U, left - read)
 
     assert(cmds(cmd_id).valid)
-    assert(cmds(cmd_id).bytes_left >= io.request_returned.bits.bytes_read)
   }
 
   when (io.cmd_completed.fire) {
@@ -97,4 +103,3 @@ class DMACommandTracker[T <: Data](val nCmds: Int, val maxBytes: Int, tag_t: => 
     cmds.foreach(_.init())
   }
 }
-

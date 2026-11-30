@@ -23,6 +23,9 @@ class LoopMatmulLdAReq(val block_size: Int, val coreMaxAddrBits: Int, val iterat
   val addr_start = UInt(log2Up(max_addr).W)
   val loop_id = UInt(log2Up(concurrent_loops).W)
   val is_resadd = Bool()
+  val mpgemm_transpose = Bool()
+  val is_fp = Bool()   // merged fp16: operand occupies 2 spad rows / DIM-block (2B/elem)
+  val resadd_fp = Bool()   // merged fp32 resadd: operand is fp32 (4B), acc adds in fp
 }
 
 class LoopMatmulLdA(block_size: Int, coreMaxAddrBits: Int, iterator_bitwidth: Int, max_addr: Int, input_w: Int,
@@ -59,15 +62,25 @@ class LoopMatmulLdA(block_size: Int, coreMaxAddrBits: Int, iterator_bitwidth: In
   val col_pad = Mux(req.transpose, req.pad_i, req.pad_k)
 
   val max_col_dim = Mux(req.transpose, req.max_i, req.max_k)
-  val max_blocks = Mux(max_col_dim <= max_block_len.U, max_col_dim, max_block_len.U)
+  // merged fp16/fp32-resadd: single-block per mvin (is_fp 2-row split, or fp32
+  // resadd 4B operands) — disable column block-batching. int unchanged.
+  val max_blocks = Mux(req.is_fp || req.resadd_fp, 1.U,
+    Mux(max_col_dim <= max_block_len.U, max_col_dim, max_block_len.U))
 
   val sp_addr_start = req.addr_start
 
-  val dram_offset = (row_iterator * req.dram_stride + col_iterator) * block_size.U * (input_w/8).U
+  // merged: element bytes = fp16(2) for is_fp, fp32(4) for fp resadd, else input_w.
+  val ebytes = Mux(req.is_fp, 2.U, Mux(req.resadd_fp, 4.U, (input_w/8).U))
+  val sp_blk = Mux(req.is_fp, (2*block_size).U, block_size.U)
+
+  val dram_offset = (row_iterator * req.dram_stride + col_iterator) * block_size.U * ebytes
   val dram_addr = req.dram_addr + LoopMatmul.castDramOffset(dram_offset)
-  val sp_addr = sp_addr_start + (row_iterator * max_col_iterator + col_iterator) * block_size.U
+  val sp_addr = sp_addr_start + (row_iterator * max_col_iterator + col_iterator) * sp_blk
   val blocks = Mux(col_iterator + max_blocks <= max_col_iterator, max_blocks, max_col_iterator-col_iterator)
-  val cols = (blocks * block_size.U) - Mux(col_iterator + blocks >= max_col_iterator, col_pad, 0.U)
+  // MERGED fp16: no col-pad crop — load the FULL col-block so the fp16 lo/hi spad
+  // split fills whole 8-fp16 rows (invalid cols masked downstream by mvout pad).
+  val cols = (blocks * block_size.U) - Mux(req.is_fp, 0.U,
+    Mux(col_iterator + blocks >= max_col_iterator, col_pad, 0.U))
   val rows = block_size.U - Mux(row_iterator === max_row_iterator-1.U, row_pad, 0.U)
 
   val mvin_cmd = Wire(new RoCCCommand)
@@ -102,8 +115,29 @@ class LoopMatmulLdA(block_size: Int, coreMaxAddrBits: Int, iterator_bitwidth: In
     val i_blocks = Mux(req.transpose, max_blocks, 1.U)
     val k_blocks = Mux(req.transpose, 1.U, max_blocks)
 
-    val next_i = floorAdd(i, i_blocks, req.max_i)
-    val next_k = floorAdd(k, k_blocks, req.max_k, next_i === 0.U)
+    // val next_i = floorAdd(i, i_blocks, req.max_i)
+    // val next_k = floorAdd(k, k_blocks, req.max_k, next_i === 0.U)
+
+    val next_i = Wire(UInt(iterator_bitwidth.W))
+    val next_k = Wire(UInt(iterator_bitwidth.W))
+
+    when (req.mpgemm_transpose) {
+      // 🔹 mpgemm: k가 innermost, i가 outermost
+      //   for (i) for (k) 형태
+      val next_k_kfirst = floorAdd(k, k_blocks, req.max_k)
+      val next_i_kfirst = floorAdd(i, i_blocks, req.max_i, next_k_kfirst === 0.U)
+
+      next_k := next_k_kfirst
+      next_i := next_i_kfirst
+    } .otherwise {
+      // 🔹 기본 모드: 기존 동작 유지 (i가 innermost)
+      //   for (k) for (i)
+      val next_i_default = floorAdd(i, i_blocks, req.max_i)
+      val next_k_default = floorAdd(k, k_blocks, req.max_k, next_i_default === 0.U)
+
+      next_i := next_i_default
+      next_k := next_k_default
+    }
 
     i := next_i
     k := next_k
@@ -134,6 +168,9 @@ class LoopMatmulLdBReq(val block_size: Int, val coreMaxAddrBits: Int, val iterat
   val addr_end = UInt(log2Up(max_addr+1).W)
   val loop_id = UInt(log2Up(concurrent_loops).W)
   val is_resadd = Bool()
+  val mpgemm_transpose = Bool()
+  val is_fp = Bool()   // merged fp16: 2 spad rows / DIM-block (2B/elem)
+  val resadd_fp = Bool()   // merged fp32 resadd: operand fp32 (4B), acc adds in fp
 }
 
 class LoopMatmulLdB(block_size: Int, coreMaxAddrBits: Int, iterator_bitwidth: Int, max_addr: Int, input_w: Int,
@@ -173,16 +210,25 @@ class LoopMatmulLdB(block_size: Int, coreMaxAddrBits: Int, iterator_bitwidth: In
   val col_pad = Mux(req.transpose, req.pad_k, req.pad_j)
 
   val max_col_dim = Mux(req.transpose, req.max_k, req.max_j)
-  val max_blocks = Mux(max_col_dim <= max_block_len.U, max_col_dim, max_block_len.U)
+  // merged fp16/fp32-resadd: single-block per mvin. int unchanged.
+  val max_blocks = Mux(req.is_fp || req.resadd_fp, 1.U,
+    Mux(max_col_dim <= max_block_len.U, max_col_dim, max_block_len.U))
 
-  val sp_addr_start = Mux(req.is_resadd, req.addr_end, req.addr_end - req.max_k * req.max_j * block_size.U)
+  // merged: element bytes = fp16(2) for is_fp, fp32(4) for fp resadd, else input_w.
+  val ebytes = Mux(req.is_fp, 2.U, Mux(req.resadd_fp, 4.U, (input_w/8).U))
+  val sp_blk = Mux(req.is_fp, (2*block_size).U, block_size.U)
 
-  val dram_offset = (row_iterator * req.dram_stride + col_iterator) * block_size.U * (input_w/8).U
+  val sp_addr_start = Mux(req.is_resadd, req.addr_end, req.addr_end - req.max_k * req.max_j * sp_blk)
+
+  val dram_offset = (row_iterator * req.dram_stride + col_iterator) * block_size.U * ebytes
   val dram_addr = req.dram_addr + LoopMatmul.castDramOffset(dram_offset)
-  val sp_addr = sp_addr_start + (row_iterator * max_col_iterator + col_iterator) * block_size.U
+  val sp_addr = sp_addr_start + (row_iterator * max_col_iterator + col_iterator) * sp_blk
   val blocks = Mux(col_iterator + max_blocks <= max_col_iterator, max_blocks, max_col_iterator-col_iterator)
-  val cols = (blocks * block_size.U) - Mux(col_iterator + blocks >= max_col_iterator, col_pad, 0.U)
-  val rows = block_size.U - Mux(max_row_iterator === max_row_iterator-1.U, row_pad, 0.U)
+  // MERGED fp16: no col-pad crop — load the FULL col-block so the fp16 lo/hi spad
+  // split fills whole 8-fp16 rows (invalid cols masked downstream by mvout pad).
+  val cols = (blocks * block_size.U) - Mux(req.is_fp, 0.U,
+    Mux(col_iterator + blocks >= max_col_iterator, col_pad, 0.U))
+  val rows = block_size.U - Mux(row_iterator === max_row_iterator-1.U, row_pad, 0.U)
 
   val mvin_cmd = Wire(new RoCCCommand)
   mvin_cmd := DontCare
@@ -197,7 +243,9 @@ class LoopMatmulLdB(block_size: Int, coreMaxAddrBits: Int, iterator_bitwidth: In
   mvin_cmd.rs2 := mvin_cmd_rs2.asUInt
 
   when (req.is_resadd){
-    mvin_cmd_rs2.local_addr := cast_to_acc_addr(mvin_cmd_rs2.local_addr, sp_addr, accumulate = true.B, read_full = false.B)
+    // fp resadd: mark the acc accumulate address is_fp so the shared acc adder
+    // adds in fp32 (Scratchpad routes tag.addr.is_fp -> bio.write.is_fp).
+    mvin_cmd_rs2.local_addr := cast_to_acc_addr(mvin_cmd_rs2.local_addr, sp_addr, accumulate = true.B, read_full = false.B, is_fp = req.resadd_fp)
   }
 
   io.req.ready := state === idle
@@ -217,8 +265,27 @@ class LoopMatmulLdB(block_size: Int, coreMaxAddrBits: Int, iterator_bitwidth: In
     val j_blocks = Mux(req.transpose, 1.U, max_blocks)
     val k_blocks = Mux(req.transpose, max_blocks, 1.U)
 
-    val next_j = floorAdd(j, j_blocks, req.max_j)
-    val next_k = floorAdd(k, k_blocks, req.max_k, next_j === 0.U)
+    // val next_j = floorAdd(j, j_blocks, req.max_j)
+    // val next_k = floorAdd(k, k_blocks, req.max_k, next_j === 0.U)
+
+    val next_j = Wire(UInt(iterator_bitwidth.W))
+    val next_k = Wire(UInt(iterator_bitwidth.W))
+
+    when (req.mpgemm_transpose) {
+      // 🔹 mpgemm_transpose: k가 innermost, j가 outermost
+      val next_k_kfirst = floorAdd(k, k_blocks, req.max_k)
+      val next_j_kfirst = floorAdd(j, j_blocks, req.max_j, next_k_kfirst === 0.U)
+
+      next_k := next_k_kfirst
+      next_j := next_j_kfirst
+    } .otherwise {
+      // 🔹 기본 모드: 기존 동작 유지 (j innermost)
+      val next_j_default = floorAdd(j, j_blocks, req.max_j)
+      val next_k_default = floorAdd(k, k_blocks, req.max_k, next_j_default === 0.U)
+
+      next_j := next_j_default
+      next_k := next_k_default
+    }
 
     j := next_j
     k := next_k
@@ -331,6 +398,83 @@ class LoopMatmulLdD(block_size: Int, coreMaxAddrBits: Int, iterator_bitwidth: In
   }
 }
 
+// LdScale: loads the per-channel output scale vector (one acc-row-wide = DIM fp32
+// per J-block) from DRAM into Scratchpad.scale_buf via is_scale mvins. Iterates the
+// J-blocks (j = 0..max_j-1) into RESIDENT slots (scale_buf_id = j), loading every
+// block up front -- scale_buf holds GemminiISA.SCALE_BUF_SLOTS blocks, so no reuse
+// within a loop as long as max_j <= SCALE_BUF_SLOTS.
+//
+// Slot reuse ACROSS loops (channel tiles) is ordered by the ReservationStation, not
+// by any throttle here: a mvout declares the scale_buf slot it snapshots (opb), so an
+// LdScale refilling that slot waits for those mvouts (WAR) and a mvout waits for the
+// LdScale that fills its slot (RAW). See ReservationStation.OpT.overlaps.
+//
+// dram_addr == 0 => per-channel scale disabled (idle immediately).
+class LoopMatmulLdScaleReq(val block_size: Int, val coreMaxAddrBits: Int, val iterator_bitwidth: Int, val concurrent_loops: Int) extends Bundle {
+  val max_j = UInt(iterator_bitwidth.W)
+  val dram_addr = UInt(coreMaxAddrBits.W)
+  val scale_buf_id_base = UInt(GemminiISA.SCALE_BUF_ID_W.W)   // disjoint scale_buf slot base for this channel-tile
+  val loop_id = UInt(log2Up(concurrent_loops).W)
+}
+
+class LoopMatmulLdScale(block_size: Int, coreMaxAddrBits: Int, iterator_bitwidth: Int, concurrent_loops: Int, mvin_rs2_t: MvinRs2)
+                       (implicit p: Parameters) extends Module {
+  val io = IO(new Bundle {
+    val req = Flipped(Decoupled(new LoopMatmulLdScaleReq(block_size, coreMaxAddrBits, iterator_bitwidth, concurrent_loops)))
+    val cmd = Decoupled(Output(new RoCCCommand))
+    val idle = Output(Bool())
+    val rob_overloaded = Input(Bool())
+    val loop_id = Output(UInt(log2Up(concurrent_loops).W))
+    val j = Output(UInt(iterator_bitwidth.W))      // # channel-blocks issued so far
+  })
+
+  object State extends ChiselEnum { val idle, ld = Value }
+  import State._
+  val state = RegInit(idle)
+  val req = Reg(new LoopMatmulLdScaleReq(block_size, coreMaxAddrBits, iterator_bitwidth, concurrent_loops))
+
+  val j = Reg(UInt(iterator_bitwidth.W))
+
+  val dram_offset = j * (block_size * 4).U   // DIM fp32 scales per J-block
+  val dram_addr = req.dram_addr + LoopMatmul.castDramOffset(dram_offset)
+
+  val mvin_cmd = Wire(new RoCCCommand)
+  mvin_cmd := DontCare
+  mvin_cmd.inst.funct := LOAD3_CMD
+  mvin_cmd.rs1 := dram_addr
+
+  val mvin_cmd_rs2 = Wire(mvin_rs2_t.cloneType)
+  mvin_cmd_rs2 := DontCare
+  mvin_cmd_rs2.num_rows := 1.U
+  mvin_cmd_rs2.num_cols := block_size.U
+  // is_acc so the reader uses acc bitwidth (4B/elem); is_scale diverts to scale_buf(j).
+  mvin_cmd_rs2.local_addr := cast_to_acc_addr(mvin_cmd_rs2.local_addr, 0.U, accumulate = false.B, read_full = false.B, is_scale = true.B, scale_buf_id = req.scale_buf_id_base +& j)
+  mvin_cmd.rs2 := mvin_cmd_rs2.asUInt
+
+  io.req.ready := state === idle
+  io.idle := state === idle
+  io.loop_id := req.loop_id
+  io.j := j
+
+  // RESIDENT: load every channel-block up front; StC is gated on ldscale_completed.
+  io.cmd.valid := state === ld && !io.rob_overloaded && req.dram_addr =/= 0.U
+  io.cmd.bits := mvin_cmd
+
+  when (req.dram_addr === 0.U) {
+    state := idle
+  }.elsewhen (io.cmd.fire) {
+    val next_j = j + 1.U
+    j := next_j
+    when (next_j === req.max_j) { state := idle }   // keep j at max_j (monotonic) when done
+  }
+
+  when (io.req.fire) {
+    req := io.req.bits
+    state := ld
+    j := 0.U
+  }
+}
+
 // Compute
 class LoopMatmulExecuteReq(val block_size: Int, val coreMaxAddrBits: Int, val iterator_bitwidth: Int, val max_addr: Int, val max_acc_addr: Int, val concurrent_loops: Int) extends Bundle {
   val max_j = UInt(iterator_bitwidth.W)
@@ -339,14 +483,16 @@ class LoopMatmulExecuteReq(val block_size: Int, val coreMaxAddrBits: Int, val it
   val pad_j = UInt(log2Up(block_size).W)
   val pad_k = UInt(log2Up(block_size).W)
   val pad_i = UInt(log2Up(block_size).W)
-  val a_tranpose = Bool()
-  val b_tranpose = Bool()
+  val a_transpose = Bool()
+  val b_transpose = Bool()
   val accumulate = Bool()
   val a_addr_start = UInt(log2Up(max_addr).W)
   val b_addr_end = UInt(log2Up(max_addr+1).W)
   val c_addr_start = UInt(log2Up(max_acc_addr).W)
   val loop_id = UInt(log2Up(concurrent_loops).W)
   val skip = Bool()
+  val is_mpgemm = Bool()
+  val is_fp = Bool()   // merged fp16: A/B occupy 2 spad rows / DIM-block
 }
 
 class LoopMatmulExecute(block_size: Int, coreMaxAddrBits: Int, iterator_bitwidth: Int, max_addr: Int, max_acc_addr: Int, concurrent_loops: Int,
@@ -383,24 +529,31 @@ class LoopMatmulExecute(block_size: Int, coreMaxAddrBits: Int, iterator_bitwidth
 
   val req = Reg(new LoopMatmulExecuteReq(block_size, coreMaxAddrBits, iterator_bitwidth, max_addr, max_acc_addr, concurrent_loops))
 
+  val mpgemm_transpose = req.is_mpgemm && req.b_transpose
+
+  // merged fp16: A/B occupy 2*block_size spad rows / DIM-block (C/acc unchanged).
+  val sp_blk = Mux(req.is_fp, (2*block_size).U, block_size.U)
+
   val c_addr_start = /*(BigInt(1) << 31).U |*/ req.c_addr_start
-  val b_addr_start = req.b_addr_end - req.max_k * req.max_j * block_size.U
+  val b_addr_start = req.b_addr_end - req.max_k * req.max_j * sp_blk
 
   val k = Reg(UInt(iterator_bitwidth.W))
   val j = Reg(UInt(iterator_bitwidth.W))
   val i = Reg(UInt(iterator_bitwidth.W))
 
-  val a_row = Mux(req.a_tranpose, k, i)
-  val a_col = Mux(req.a_tranpose, i, k)
-  val b_row = Mux(req.b_tranpose, j, k)
-  val b_col = Mux(req.b_tranpose, k, j)
+  val a_row = Mux(req.a_transpose, k, i)
+  val a_col = Mux(req.a_transpose, i, k)
+  val b_row = Mux(req.b_transpose, j, k)
+  val b_col = Mux(req.b_transpose, k, j)
 
-  val a_max_col = Mux(req.a_tranpose, req.max_i, req.max_k)
-  val b_max_col = Mux(req.b_tranpose, req.max_k, req.max_j)
+  val a_max_col = Mux(req.a_transpose, req.max_i, req.max_k)
+  val b_max_col = Mux(req.b_transpose, req.max_k, req.max_j)
 
-  val a_addr = req.a_addr_start + (a_row * a_max_col + a_col) * block_size.U
-  val b_addr = b_addr_start + (b_row * b_max_col + b_col) * block_size.U
-  val c_addr = c_addr_start + (i * req.max_j + j) * block_size.U
+  val a_addr = req.a_addr_start + (a_row * a_max_col + a_col) * sp_blk
+  val b_addr = b_addr_start + (b_row * b_max_col + b_col) * sp_blk
+  val c_addr_base = c_addr_start + (i * req.max_j + j) * block_size.U
+  val c_addr_mpgemm = c_addr_start + (i * req.max_j + j) * block_size.U * 4.U
+  val c_addr = Mux(req.is_mpgemm, c_addr_mpgemm, c_addr_base)
 
   val a_cols = block_size.U - Mux(k === req.max_k - 1.U, req.pad_k, 0.U)
   val a_rows = block_size.U - Mux(i === req.max_i - 1.U, req.pad_i, 0.U)
@@ -408,6 +561,8 @@ class LoopMatmulExecute(block_size: Int, coreMaxAddrBits: Int, iterator_bitwidth
   val b_rows = block_size.U - Mux(k === req.max_k - 1.U, req.pad_k, 0.U)
   val c_cols = block_size.U - Mux(j === req.max_j - 1.U, req.pad_j, 0.U)
   val c_rows = block_size.U - Mux(i === req.max_i - 1.U, req.pad_i, 0.U)
+
+  val is_mpgemm = req.is_mpgemm
 
   val pre_cmd = Wire(new RoCCCommand)
   pre_cmd := DontCare
@@ -417,11 +572,12 @@ class LoopMatmulExecute(block_size: Int, coreMaxAddrBits: Int, iterator_bitwidth
   pre_cmd_rs1 := DontCare
   pre_cmd_rs1.num_rows := b_rows.asUInt
   pre_cmd_rs1.num_cols := b_cols.asUInt
-  pre_cmd_rs1.local_addr := Mux(i === 0.U, cast_to_sp_addr(pre_cmd_rs1.local_addr, b_addr),
+  pre_cmd_rs1.local_addr := Mux( mpgemm_transpose || (i === 0.U) , cast_to_sp_addr(pre_cmd_rs1.local_addr, b_addr),
     garbage_addr(pre_cmd_rs1.local_addr))
 
   val pre_cmd_rs2 = Wire(preload_rs2_t.cloneType)
   pre_cmd_rs2 := DontCare
+  pre_cmd_rs2._spacer2 := Cat(is_mpgemm, 0.U((pre_cmd_rs2._spacer2.getWidth-1).W))
   pre_cmd_rs2.num_rows := c_rows.asUInt
   pre_cmd_rs2.num_cols := c_cols.asUInt
   pre_cmd_rs2.local_addr := cast_to_acc_addr(pre_cmd_rs2.local_addr, c_addr, accumulate = req.accumulate || k =/= 0.U, read_full = false.B)
@@ -431,7 +587,7 @@ class LoopMatmulExecute(block_size: Int, coreMaxAddrBits: Int, iterator_bitwidth
 
   val comp_cmd = Wire(new RoCCCommand())
   comp_cmd := DontCare
-  comp_cmd.inst.funct := Mux(i === 0.U, COMPUTE_AND_FLIP_CMD, COMPUTE_AND_STAY_CMD)
+  comp_cmd.inst.funct := Mux( mpgemm_transpose || (i === 0.U), COMPUTE_AND_FLIP_CMD, COMPUTE_AND_STAY_CMD)
 
   val comp_cmd_rs1 = Wire(compute_rs1_t.cloneType)
   comp_cmd_rs1 := DontCare
@@ -441,6 +597,7 @@ class LoopMatmulExecute(block_size: Int, coreMaxAddrBits: Int, iterator_bitwidth
 
   val comp_cmd_rs2 = Wire(compute_rs2_t.cloneType)
   comp_cmd_rs2 := DontCare
+  comp_cmd_rs2._spacer2 := Cat(is_mpgemm, 0.U((comp_cmd_rs2._spacer2.getWidth-1).W)) 
   comp_cmd_rs2.num_rows := block_size.U
   comp_cmd_rs2.num_cols := block_size.U
   comp_cmd_rs2.local_addr := garbage_addr(comp_cmd_rs2.local_addr)
@@ -455,8 +612,21 @@ class LoopMatmulExecute(block_size: Int, coreMaxAddrBits: Int, iterator_bitwidth
   io.idle := state === idle
 
   // The order here is k, j, i
-  val lda_ahead = io.lda_completed || io.ld_ka > k || (io.ld_ka === k && io.ld_i > i)
-  val ldb_ahead = io.ldb_completed || io.ld_kb > k || (io.ld_ka === k && io.ld_j > j)
+  // val lda_ahead = io.lda_completed || io.ld_ka > k || (io.ld_ka === k && io.ld_i > i)
+  // val ldb_ahead = io.ldb_completed || io.ld_kb > k || (io.ld_kb === k && io.ld_j > j)
+
+  val lda_ahead = io.lda_completed || Mux(mpgemm_transpose,
+    // mpgemm: (i, k) 순서로 앞서 있는지?
+    (io.ld_i  > i) || (io.ld_i === i  && io.ld_ka > k),
+    // 기본: (k, i) 순서로 앞서 있는지?
+    (io.ld_ka > k) || (io.ld_ka === k && io.ld_i  > i)
+  )
+  val ldb_ahead = io.ldb_completed || Mux(mpgemm_transpose,
+    // mpgemm: (j, k) 순서
+    (io.ld_j  > j) || (io.ld_j === j  && io.ld_kb > k),
+    // 기본: (k, j) 순서
+    (io.ld_kb > k) || (io.ld_kb === k && io.ld_j  > j)
+  )
   val ldd_ahead = io.ldd_completed
   val ld_ahead = lda_ahead && ldb_ahead && ldd_ahead
 
@@ -471,9 +641,24 @@ class LoopMatmulExecute(block_size: Int, coreMaxAddrBits: Int, iterator_bitwidth
     when (state === pre) {
       state := comp
     }.otherwise {
-      val next_i = floorAdd(i, 1.U, req.max_i)
-      val next_j = floorAdd(j, 1.U, req.max_j, next_i === 0.U)
-      val next_k = floorAdd(k, 1.U, req.max_k, next_j === 0.U && next_i === 0.U)
+      // val next_i = floorAdd(i, 1.U, req.max_i)
+      // val next_j = floorAdd(j, 1.U, req.max_j, next_i === 0.U)
+      // val next_k = floorAdd(k, 1.U, req.max_k, next_j === 0.U && next_i === 0.U)
+
+      // 기본 모드: i -> j -> k 순(현재 동작 유지)
+      val next_i_ijk = floorAdd(i, 1.U, req.max_i)
+      val next_j_ijk = floorAdd(j, 1.U, req.max_j, next_i_ijk === 0.U)
+      val next_k_ijk = floorAdd(k, 1.U, req.max_k, next_j_ijk === 0.U && next_i_ijk === 0.U)
+
+      // mpgemm 모드: k -> j -> i 순 (k가 가장 빨리 도는 루프)
+      val next_k_kji = floorAdd(k, 1.U, req.max_k)
+      val next_j_kji = floorAdd(j, 1.U, req.max_j, next_k_kji === 0.U)
+      val next_i_kji = floorAdd(i, 1.U, req.max_i, next_k_kji === 0.U && next_j_kji === 0.U)
+
+      // is_mpgemm에 따라 어떤 순서를 쓸지 선택
+      val next_i = Mux(mpgemm_transpose, next_i_kji, next_i_ijk)
+      val next_j = Mux(mpgemm_transpose, next_j_kji, next_j_ijk)
+      val next_k = Mux(mpgemm_transpose, next_k_kji, next_k_ijk)
 
       k := next_k
       j := next_j
@@ -491,7 +676,7 @@ class LoopMatmulExecute(block_size: Int, coreMaxAddrBits: Int, iterator_bitwidth
     i := 0.U
   }
 
-  assert(!(state =/= idle && req.a_tranpose && req.b_tranpose))
+  assert(!(state =/= idle && req.a_transpose && req.b_transpose))
 }
 
 // StC
@@ -509,6 +694,27 @@ class LoopMatmulStCReq(val block_size: Int, val coreMaxAddrBits: Int, val iterat
   val addr_start = UInt(log2Up(max_acc_addr).W)
   val loop_id = UInt(log2Up(concurrent_loops).W)
   val is_resadd = Bool()
+  val mpgemm_transpose = Bool()
+  // per-row output scale active for THIS loop. It has to live in the request, not on a
+  // live input wire: loop_requesting_st switches to the NEXT loop the moment st_started
+  // is set, so a wire would flip mid-execution while i/j still belong to the running loop.
+  // That mismatch made scale_buf_id fall back from i to j after the first row-block.
+  val per_row = Bool()
+  // Disjoint scale_buf slot base for THIS outer tile's mvouts. Without it every outer tile
+  // reads slots from 0, so tile i0's LdScale overwrites slots that tile i0-1's mvouts have
+  // not snapshotted yet -- the leading rows of the earlier tile silently take the later
+  // tile's scales. Same reason it lives in the request rather than on a live wire as per_row:
+  // loop_requesting_st switches the moment st_started sets.
+  val scale_buf_id_base = UInt(SCALE_BUF_ID_W.W)
+  // per-channel has the identical hazard, and it is NOT hypothetical: with full_c=false the
+  // wire going false mid-loop lets max_blocks exceed 1, so one mvout spans several
+  // column-blocks while scale_buf_id stays at the first block's j -- every block after the
+  // first then takes the wrong scale vector. Reproduced as `int8 per_channel=ON` failing
+  // from column 16 (= DIM) onward. It stayed hidden because req.full_c independently forces
+  // max_blocks=1, and the only per-channel matmul test used fp32 output. LoopConv already
+  // passes this through its request (LoopConv.scala st.io.req.bits.per_channel_scale);
+  // LoopMatmul's live wire was the anomaly.
+  val per_channel = Bool()
 }
 
 class LoopMatmulStC(block_size: Int, coreMaxAddrBits: Int, iterator_bitwidth: Int, max_acc_addr: Int, input_w: Int, acc_w: Int, max_block_len: Int, concurrent_loops: Int, mvout_rs2_t: MvoutRs2)
@@ -521,6 +727,7 @@ class LoopMatmulStC(block_size: Int, coreMaxAddrBits: Int, iterator_bitwidth: In
     val ex_j = Input(UInt(iterator_bitwidth.W))
     val ex_i = Input(UInt(iterator_bitwidth.W))
     val ex_completed = Input(Bool())
+
 
     val j = Output(UInt(iterator_bitwidth.W))
     val i = Output(UInt(iterator_bitwidth.W))
@@ -539,7 +746,8 @@ class LoopMatmulStC(block_size: Int, coreMaxAddrBits: Int, iterator_bitwidth: In
 
   val req = Reg(new LoopMatmulStCReq(block_size, coreMaxAddrBits, iterator_bitwidth, max_acc_addr, concurrent_loops))
 
-  val max_blocks = Mux(req.full_c, 1.U, Mux(req.max_j <= max_block_len.U, req.max_j, max_block_len.U))
+  // per-channel scale: one mvout = one DIM-block so scale_buf (DIM wide) maps 1:1.
+  val max_blocks = Mux(req.full_c || req.per_channel, 1.U, Mux(req.max_j <= max_block_len.U, req.max_j, max_block_len.U))
 
   // Non-normalization-related iterators and calculations
   val j = Reg(UInt(iterator_bitwidth.W))
@@ -564,6 +772,13 @@ class LoopMatmulStC(block_size: Int, coreMaxAddrBits: Int, iterator_bitwidth: In
   mvout_cmd_rs2 := DontCare
   mvout_cmd_rs2.num_rows := rows.asUInt
   mvout_cmd_rs2.num_cols := cols.asUInt
+  // Resident scale_buf slot. per-channel: the channel-block j. per-row: the ROW-block i --
+  // the field is reused rather than duplicated, so the ReservationStation's scale_buf
+  // RAW/WAR tracking (which keys on scale_buf_id) stays correct for both without change.
+  // +base: each outer tile owns a disjoint slot range (ring-allocated in software), so a
+  // later tile's LdScale cannot land on slots an earlier tile's mvouts still have to read.
+  // Truncation on assignment is the ring wrap; software fences before it can happen.
+  mvout_cmd_rs2.scale_buf_id := req.scale_buf_id_base + Mux(req.per_row, i, j)
   mvout_cmd_rs2.local_addr := cast_to_acc_addr(mvout_cmd_rs2.local_addr, sp_addr, accumulate = false.B, read_full = req.full_c)
   mvout_cmd.rs2 := mvout_cmd_rs2.asUInt
 
@@ -624,11 +839,22 @@ class LoopMatmulStC(block_size: Int, coreMaxAddrBits: Int, iterator_bitwidth: In
   io.idle := state === idle
 
   // The order here is k, j, i when not doing LAYERNORM or SOFTMAX
-  val ex_ahead = WireInit(io.ex_completed ||
+  val ex_ahead_default = io.ex_completed ||
     ((req.act =/= Activation.LAYERNORM) && (req.act =/= Activation.SOFTMAX) &&
       (io.ex_k === req.max_k - 1.U &&
         (io.ex_j >= j + blocks ||
-          ((io.ex_j === j + blocks - 1.U) && io.ex_i > i)))))
+          ((io.ex_j === j + blocks - 1.U) && io.ex_i > i))))
+  val ex_ahead_default_kfirst = io.ex_completed ||
+    ((req.act =/= Activation.LAYERNORM) && (req.act =/= Activation.SOFTMAX) &&
+      (
+        // 순서: (i, j, k) 기준으로 (i, j_end, max_k-1)를 넘어섰는지?
+        (io.ex_i > i) ||
+        (io.ex_i === i && (
+          (io.ex_j > j + blocks - 1.U ) 
+          // || (io.ex_j === j + blocks - 1.U && io.ex_k >= req.max_k - 1.U)
+        ))
+      ))
+  val ex_ahead = WireInit(Mux(req.mpgemm_transpose, ex_ahead_default_kfirst,  ex_ahead_default))
   when(req.is_resadd){
     ex_ahead := io.ex_completed || (io.ex_i > i || (io.ex_i === i && io.ex_j >= j + blocks))
   }
@@ -690,7 +916,8 @@ class LoopMatmulStC(block_size: Int, coreMaxAddrBits: Int, iterator_bitwidth: In
 }
 
 // Combined loop
-class LoopMatmulState(val iterator_bitwidth: Int, val coreMaxAddrBits: Int, val max_addr: Int, val max_acc_addr: Int) extends Bundle {
+class LoopMatmulState(val iterator_bitwidth: Int, val coreMaxAddrBits: Int, val max_addr: Int, val max_acc_addr: Int)
+                     (implicit p: Parameters) extends Bundle {
   val max_k = UInt(iterator_bitwidth.W)
   val max_j = UInt(iterator_bitwidth.W)
   val max_i = UInt(iterator_bitwidth.W)
@@ -709,8 +936,22 @@ class LoopMatmulState(val iterator_bitwidth: Int, val coreMaxAddrBits: Int, val 
   val d_dram_stride = UInt(coreMaxAddrBits.W)
   val c_dram_stride = UInt(coreMaxAddrBits.W)
 
+  val scale_dram_addr = UInt(coreMaxAddrBits.W)   // per-channel scale vector base (0 = disabled)
+  // per-row (I axis) scale vector base (0 = disabled). Carried in the previously unused rs2
+  // of LOOP_WS_CONFIG_ADDR_SCALE, so no new funct code. Mutually exclusive with
+  // scale_dram_addr in v1, which lets the SAME LdScale engine load either one.
+  val row_scale_dram_addr = UInt(coreMaxAddrBits.W)
+  // Disjoint scale_buf slot base for this outer tile. Rides the TOP bits of the same rs2 that
+  // carries row_scale_dram_addr: that field is coreMaxAddrBits wide, so everything above it
+  // is dropped anyway and is free real estate. Conv packs the same value into the low bits of
+  // its own config rs2; matmul cannot, because there the whole low half is the address.
+  val scale_buf_id_base = UInt(SCALE_BUF_ID_W.W)
+
   val a_transpose = Bool()
   val b_transpose = Bool()
+
+  val is_mpgemm = Bool()
+  val is_fp = Bool()   // merged fp16 mode (2 spad rows / DIM-block for A/B)
 
   val act = UInt(Activation.bitwidth.W)
 
@@ -728,15 +969,17 @@ class LoopMatmulState(val iterator_bitwidth: Int, val coreMaxAddrBits: Int, val 
   val ldb_started = Bool()
   val ex_started = Bool()
   val ldd_started = Bool()
+  val ldscale_started = Bool()
   val st_started = Bool()
 
   val lda_completed = Bool()
   val ldb_completed = Bool()
   val ex_completed = Bool()
   val ldd_completed = Bool()
+  val ldscale_completed = Bool()
   val st_completed = Bool()
 
-  def all_completed(dummy: Int=0): Bool = lda_completed && ldb_completed && ldd_completed && ex_completed && st_completed
+  def all_completed(dummy: Int=0): Bool = lda_completed && ldb_completed && ldd_completed && ldscale_completed && ex_completed && st_completed
 
   val a_addr_start = UInt(log2Up(max_addr).W)
   val b_addr_end = UInt(log2Up(max_addr+1).W)
@@ -747,16 +990,22 @@ class LoopMatmulState(val iterator_bitwidth: Int, val coreMaxAddrBits: Int, val 
 
     running := false.B
 
+    scale_dram_addr := 0.U   // per-channel scale disabled unless LOOP_WS_CONFIG_ADDR_SCALE sets it
+    row_scale_dram_addr := 0.U   // per-row scale likewise disabled by default
+    scale_buf_id_base := 0.U     // single-tile default; software raises it per outer tile
+
     lda_started := false.B
     ldb_started := false.B
     ex_started := false.B
     ldd_started := false.B
+    ldscale_started := false.B
     st_started := false.B
 
     lda_completed := false.B
     ldb_completed := false.B
     ex_completed := false.B
     ldd_completed := false.B
+    ldscale_completed := false.B
     st_completed := false.B
 
     //is_resadd := false.B
@@ -772,6 +1021,14 @@ class LoopMatmul(block_size: Int, coreMaxAddrBits: Int, reservation_station_size
   val max_block_len = (dma_max_bytes / (block_size * input_w / 8)) max 1
   val max_block_len_acc = (dma_max_bytes / (block_size * acc_w / 8)) max 1
 
+  // LOOP_WS_CONFIG_ADDR_SCALE rs2 carries row_scale_dram_addr in its low coreMaxAddrBits and
+  // the disjoint scale_buf slot base in its top SCALE_BUF_ID_W bits. Those two must not
+  // overlap: if the address ever widens into the base field the slot allocation would be
+  // silently corrupted, which shows up as wrong values (not a fault) in the leading rows.
+  require(coreMaxAddrBits + SCALE_BUF_ID_W <= 64,
+    s"LOOP_WS_CONFIG_ADDR_SCALE rs2 cannot hold both a ${coreMaxAddrBits}-bit address and a " +
+    s"${SCALE_BUF_ID_W}-bit scale_buf slot base")
+
   val io = IO(new Bundle {
     val in = Flipped(Decoupled(new GemminiCmd(reservation_station_size)))
     val out = Decoupled(new GemminiCmd(reservation_station_size))
@@ -784,7 +1041,7 @@ class LoopMatmul(block_size: Int, coreMaxAddrBits: Int, reservation_station_size
   // Create states
   val concurrent_loops = 2
   val loops = Reg(Vec(concurrent_loops, new LoopMatmulState(iterator_bitwidth, coreMaxAddrBits, max_addr, max_acc_addr)))
-  val head_loop_id = Reg(UInt(log2Up(concurrent_loops).W))
+  val head_loop_id = RegInit(0.U(log2Up(concurrent_loops).W))
   val tail_loop_id = (~head_loop_id).asUInt // This is the loop that we always try to configure if available
   val head_loop = loops(head_loop_id)
   val tail_loop = loops(tail_loop_id)
@@ -795,12 +1052,14 @@ class LoopMatmul(block_size: Int, coreMaxAddrBits: Int, reservation_station_size
   val loop_being_configured = loops(loop_being_configured_id)
 
   val is_resadd = RegInit(false.B)
+  val resadd_fp = RegInit(false.B)   // merged fp32 resadd (rs2 bit3)
 
   val max_all_addr = if(max_addr > max_acc_addr) max_addr else max_acc_addr 
   // Create inner modules
   val ldA = Module(new LoopMatmulLdA(block_size, coreMaxAddrBits, iterator_bitwidth, max_all_addr, input_w, max_block_len, concurrent_loops, mvin_rs2_t))
   val ldB = Module(new LoopMatmulLdB(block_size, coreMaxAddrBits, iterator_bitwidth, max_all_addr, input_w, max_block_len, concurrent_loops, mvin_rs2_t))
   val ldD = Module(new LoopMatmulLdD(block_size, coreMaxAddrBits, iterator_bitwidth, max_acc_addr, input_w, acc_w, max_block_len, max_block_len_acc, concurrent_loops, mvin_rs2_t))
+  val ldScale = Module(new LoopMatmulLdScale(block_size, coreMaxAddrBits, iterator_bitwidth, concurrent_loops, mvin_rs2_t))
   val ex = Module(new LoopMatmulExecute(block_size, coreMaxAddrBits, iterator_bitwidth, max_addr, max_acc_addr, concurrent_loops, preload_rs1_t, preload_rs2_t, compute_rs1_t, compute_rs2_t))
   val stC = Module(new LoopMatmulStC(block_size, coreMaxAddrBits, iterator_bitwidth, max_acc_addr, input_w, acc_w, max_block_len, concurrent_loops, mvout_rs2_t))
 
@@ -827,11 +1086,12 @@ class LoopMatmul(block_size: Int, coreMaxAddrBits: Int, reservation_station_size
   ldab_arb.io.inB_j := ldB.io.j
 
   // Create global arbiter
-  val arb = Module(new Arbiter(new RoCCCommand(), 4))
+  val arb = Module(new Arbiter(new RoCCCommand(), 5))
   arb.io.in(0) <> stC.io.cmd
   arb.io.in(1) <> ex.io.cmd
   arb.io.in(2) <> ldD.io.cmd
   arb.io.in(3) <> ldab_arb.io.out
+  arb.io.in(4) <> ldScale.io.cmd
   val unrolled_cmd = arb.io.out
 
   // Create reservation station utilization counters
@@ -839,7 +1099,7 @@ class LoopMatmul(block_size: Int, coreMaxAddrBits: Int, reservation_station_size
   val st_utilization = RegInit(0.U(log2Up(max_sts+1).W))
   val ex_utilization = RegInit(0.U(log2Up(max_exs+1).W))
 
-  ld_utilization := ld_utilization +& (ldA.io.cmd.fire || ldB.io.cmd.fire || ldD.io.cmd.fire) -& io.ld_completed
+  ld_utilization := ld_utilization +& (ldA.io.cmd.fire || ldB.io.cmd.fire || ldD.io.cmd.fire || ldScale.io.cmd.fire) -& io.ld_completed
   st_utilization := st_utilization +& stC.io.cmd.fire -& io.st_completed
   ex_utilization := ex_utilization +& ex.io.cmd.fire -& io.ex_completed
 
@@ -849,14 +1109,23 @@ class LoopMatmul(block_size: Int, coreMaxAddrBits: Int, reservation_station_size
 
   // Wire up unrolled command output
   val is_loop_run_cmd = cmd.bits.cmd.inst.funct === LOOP_WS
-  val is_loop_config_cmd = cmd.bits.cmd.inst.funct >= LOOP_WS_CONFIG_BOUNDS && cmd.bits.cmd.inst.funct <= LOOP_WS_CONFIG_STRIDES_DC
+  val is_loop_config_cmd = (cmd.bits.cmd.inst.funct >= LOOP_WS_CONFIG_BOUNDS && cmd.bits.cmd.inst.funct <= LOOP_WS_CONFIG_STRIDES_DC) ||
+    cmd.bits.cmd.inst.funct === LOOP_WS_CONFIG_ADDR_SCALE
   val is_loop_cmd = is_loop_run_cmd || is_loop_config_cmd
 
   io.out.bits.cmd := Mux(loop_configured, unrolled_cmd.bits, cmd.bits.cmd)
-  io.out.bits.cmd.status := cmd.bits.cmd.status // TODO This is not guaranteed to be the correct fix! We must fix this
+  io.out.bits.cmd.status := cmd.bits.cmd.status
+  io.out.bits.cmd.satp := cmd.bits.cmd.satp
+  // Bank follows the same head-of-queue snapshot as satp/status. Safe for the
+  // per-bank IRQ accounting because COMPLETE_CMD only ever leaves via the
+  // passthrough path (blocked while any loop is configured), i.e. with itself
+  // at the queue head carrying its own bank. FSM-generated commands may
+  // transiently carry the head's bank, which nothing downstream consumes.
+  io.out.bits.bank_id := cmd.bits.bank_id
   io.out.bits.rob_id := DontCare
   io.out.bits.from_matmul_fsm := Mux(loop_configured, true.B, cmd.bits.from_matmul_fsm)
   io.out.bits.from_conv_fsm := Mux(loop_configured, false.B, cmd.bits.from_conv_fsm)
+  io.out.bits.from_gemv_fsm := Mux(loop_configured, false.B, cmd.bits.from_gemv_fsm)
   io.out.valid := Mux(loop_configured, unrolled_cmd.valid, cmd.valid && !is_loop_config_cmd && !is_loop_run_cmd)
 
   cmd.ready := Mux(is_loop_cmd, !loop_being_configured.configured, !loop_configured && io.out.ready)
@@ -867,6 +1136,7 @@ class LoopMatmul(block_size: Int, coreMaxAddrBits: Int, reservation_station_size
   ldB.io.rob_overloaded := ld_utilization >= max_lds.U
   ex.io.rob_overloaded := ex_utilization >= max_exs.U
   ldD.io.rob_overloaded := ld_utilization >= max_lds.U
+  ldScale.io.rob_overloaded := ld_utilization >= max_lds.U
   stC.io.rob_overloaded := st_utilization >= max_sts.U
 
   // Wire up iterator inputs
@@ -931,17 +1201,28 @@ class LoopMatmul(block_size: Int, coreMaxAddrBits: Int, reservation_station_size
         loop_being_configured.c_dram_stride := cmd.bits.cmd.rs2
       }
 
+      is (LOOP_WS_CONFIG_ADDR_SCALE) {
+        loop_being_configured.scale_dram_addr := cmd.bits.cmd.rs1
+        loop_being_configured.row_scale_dram_addr := cmd.bits.cmd.rs2   // rs2 was unused
+        // Slot base in the top SCALE_BUF_ID_W bits of rs2, above the address field. The
+        // require makes the assumption fail loudly at elaboration if the address ever grows
+        // into those bits, rather than silently corrupting the base.
+        loop_being_configured.scale_buf_id_base := cmd.bits.cmd.rs2(63, 64 - SCALE_BUF_ID_W)
+      }
+
       is (LOOP_WS) {
         loop_being_configured.ex_accumulate := cmd.bits.cmd.rs1(0)
         loop_being_configured.full_c := cmd.bits.cmd.rs1(1)
         loop_being_configured.low_d := cmd.bits.cmd.rs1(2)
         loop_being_configured.act := cmd.bits.cmd.rs1(8+Activation.bitwidth-1, 8) // TODO magic numbers
-
+        loop_being_configured.is_mpgemm := cmd.bits.cmd.rs1(20)
+        loop_being_configured.is_fp := cmd.bits.cmd.rs1(21)   // merged fp16 mode (free bit)
         loop_being_configured.a_ex_spad_id := cmd.bits.cmd.rs1(19, 18)
-        loop_being_configured.b_ex_spad_id := cmd.bits.cmd.rs1(17, 16) 
+        loop_being_configured.b_ex_spad_id := cmd.bits.cmd.rs1(17, 16)
         loop_being_configured.a_transpose := cmd.bits.cmd.rs2(0)
         loop_being_configured.b_transpose := cmd.bits.cmd.rs2(1)
         is_resadd := cmd.bits.cmd.rs2(2)
+        resadd_fp := cmd.bits.cmd.rs2(3)   // merged fp32 resadd
 
         loop_being_configured.configured := true.B
 
@@ -967,6 +1248,9 @@ class LoopMatmul(block_size: Int, coreMaxAddrBits: Int, reservation_station_size
   ldA.io.req.bits.addr_start := Mux(loop_requesting_ldA.a_ex_spad_id === 0.U, loop_requesting_ldA.a_addr_start, (loop_requesting_ldA.a_ex_spad_id - 1.U) * (max_addr / concurrent_loops).U)
   ldA.io.req.bits.loop_id := loop_requesting_ldA_id
   ldA.io.req.bits.is_resadd := is_resadd
+  ldA.io.req.bits.resadd_fp := resadd_fp
+  ldA.io.req.bits.is_fp := loop_requesting_ldA.is_fp
+  ldA.io.req.bits.mpgemm_transpose := loop_requesting_ldA.is_mpgemm && loop_requesting_ldA.b_transpose
 
   ldA.io.req.valid := !loop_requesting_ldA.lda_started && loop_requesting_ldA.configured
 
@@ -983,10 +1267,13 @@ class LoopMatmul(block_size: Int, coreMaxAddrBits: Int, reservation_station_size
   ldB.io.req.bits.pad_k := Mux(is_resadd, loop_requesting_ldB.pad_i, loop_requesting_ldB.pad_k)
   ldB.io.req.bits.dram_addr := loop_requesting_ldB.b_dram_addr
   ldB.io.req.bits.dram_stride := loop_requesting_ldB.b_dram_stride
-  ldB.io.req.bits.transpose := loop_requesting_ldB.b_transpose
+  ldB.io.req.bits.transpose := loop_requesting_ldB.b_transpose 
   ldB.io.req.bits.addr_end := Mux(loop_requesting_ldB.b_ex_spad_id === 0.U, loop_requesting_ldB.b_addr_end, (loop_requesting_ldB.b_ex_spad_id) * (max_addr / concurrent_loops).U)
   ldB.io.req.bits.loop_id := loop_requesting_ldB_id
   ldB.io.req.bits.is_resadd := is_resadd
+  ldB.io.req.bits.resadd_fp := resadd_fp
+  ldB.io.req.bits.is_fp := loop_requesting_ldB.is_fp
+  ldB.io.req.bits.mpgemm_transpose := loop_requesting_ldB.is_mpgemm && loop_requesting_ldB.b_transpose
 
   ldB.io.req.valid := !loop_requesting_ldB.ldb_started && loop_requesting_ldB.configured
 
@@ -1006,11 +1293,13 @@ class LoopMatmul(block_size: Int, coreMaxAddrBits: Int, reservation_station_size
   ex.io.req.bits.accumulate := loop_requesting_ex.ex_accumulate
   ex.io.req.bits.a_addr_start := Mux(loop_requesting_ex.a_ex_spad_id === 0.U, loop_requesting_ex.a_addr_start, (loop_requesting_ex.a_ex_spad_id - 1.U) * (max_addr / concurrent_loops).U)
   ex.io.req.bits.b_addr_end := Mux(loop_requesting_ex.b_ex_spad_id === 0.U, loop_requesting_ex.b_addr_end, (loop_requesting_ex.b_ex_spad_id) * (max_addr / concurrent_loops).U) 
-  ex.io.req.bits.a_tranpose := loop_requesting_ex.a_transpose
-  ex.io.req.bits.b_tranpose := loop_requesting_ex.b_transpose
+  ex.io.req.bits.a_transpose := loop_requesting_ex.a_transpose
+  ex.io.req.bits.b_transpose := loop_requesting_ex.b_transpose
   ex.io.req.bits.c_addr_start := ex_c_addr_start
   ex.io.req.bits.loop_id := loop_requesting_ex_id
   ex.io.req.bits.skip := is_resadd
+  ex.io.req.bits.is_mpgemm := loop_requesting_ex.is_mpgemm
+  ex.io.req.bits.is_fp := loop_requesting_ex.is_fp
 
   ex.io.req.valid := !loop_requesting_ex.ex_started && loop_requesting_ex.lda_started &&
     loop_requesting_ex.ldb_started && loop_requesting_ex.ldd_started && loop_requesting_ex.configured 
@@ -1047,10 +1336,38 @@ class LoopMatmul(block_size: Int, coreMaxAddrBits: Int, reservation_station_size
     }
   }
 
+  val loop_requesting_ldScale_id = Mux(head_loop.ldscale_started, tail_loop_id, head_loop_id)
+  val loop_requesting_ldScale = loops(loop_requesting_ldScale_id)
+  // per-row reuses the SAME LdScale engine: a scale mvin is "load DIM fp32 into slot n",
+  // which is exactly what a row-block needs too. Only the iteration bound and the base
+  // address differ (I-blocks from row_scale_dram_addr vs J-blocks from scale_dram_addr).
+  // Legal because per-row and per-channel are mutually exclusive in v1.
+  val ldscale_is_row = loop_requesting_ldScale.row_scale_dram_addr =/= 0.U
+  ldScale.io.req.bits.max_j := Mux(ldscale_is_row, loop_requesting_ldScale.max_i, loop_requesting_ldScale.max_j)
+  ldScale.io.req.bits.dram_addr := Mux(ldscale_is_row, loop_requesting_ldScale.row_scale_dram_addr,
+    loop_requesting_ldScale.scale_dram_addr)
+  // Disjoint per-tile slot base, mirroring conv. Was hardcoded 0, which assumed a single
+  // scale-load tile; tiled_matmul_outer advances row_scale_dram_addr per outer I-tile, so
+  // every tile refilled slots from 0 and raced the previous tile's mvouts.
+  ldScale.io.req.bits.scale_buf_id_base := loop_requesting_ldScale.scale_buf_id_base
+  ldScale.io.req.bits.loop_id := loop_requesting_ldScale_id
+  // The scale_buf reuse hazard across the 2 concurrent loops is now tracked exactly by the
+  // ReservationStation: a mvout declares the scale_buf slot it snapshots (opb), so an ldScale
+  // refilling that slot waits for those mvouts (WAR) and a mvout waits for the ldScale that
+  // fills its slot (RAW). The old loop-level serialize gate (scale_buf_busy: block LdScale
+  // until the OTHER loop's stores fully drained) is therefore redundant -- and harmful: it
+  // gated LdScale on store drain while stores were themselves gated on ld_scale_completed,
+  // a cross-loop circular wait that could deadlock once ld/ex saturated the ROB.
+  ldScale.io.req.valid := !loop_requesting_ldScale.ldscale_started && loop_requesting_ldScale.configured
+  when (ldScale.io.req.fire) {
+    loop_requesting_ldScale.running := true.B
+    loop_requesting_ldScale.ldscale_started := true.B
+  }
+
   val loop_requesting_st_id = Mux(head_loop.st_started, tail_loop_id, head_loop_id)
   val loop_requesting_st = loops(loop_requesting_st_id)
   stC.io.req.bits.max_k := Mux(is_resadd, 1.U, loop_requesting_st.max_k)
-  stC.io.req.bits.max_j := loop_requesting_st.max_j
+  stC.io.req.bits.max_j := Mux(loop_requesting_st.is_mpgemm, loop_requesting_st.max_j * 4.U, loop_requesting_st.max_j)
   stC.io.req.bits.max_i := loop_requesting_st.max_i
   stC.io.req.bits.pad_j := loop_requesting_st.pad_j
   stC.io.req.bits.pad_i := loop_requesting_st.pad_i
@@ -1061,9 +1378,18 @@ class LoopMatmul(block_size: Int, coreMaxAddrBits: Int, reservation_station_size
   stC.io.req.bits.addr_start := st_c_addr_start
   stC.io.req.bits.loop_id := loop_requesting_st_id
   stC.io.req.bits.is_resadd := is_resadd
+  stC.io.req.bits.mpgemm_transpose := loop_requesting_st.is_mpgemm && loop_requesting_st.b_transpose
 
-
-  stC.io.req.valid := !loop_requesting_st.st_started && loop_requesting_st.ex_started && loop_requesting_st.configured
+  // RESIDENT per-channel scale: StC starts only after ALL channel-blocks are loaded
+  // (ldscale_completed). per_channel forces max_blocks=1 so each mvout = one DIM-block.
+  stC.io.req.valid := !loop_requesting_st.st_started && loop_requesting_st.ex_started && loop_requesting_st.ldscale_completed && loop_requesting_st.configured
+  stC.io.req.bits.per_channel := loop_requesting_st.scale_dram_addr =/= 0.U
+  // per-row does NOT force max_blocks==1: row_counter in StoreController advances per row
+  // independently of block_counter. It only redirects scale_buf_id from j to i.
+  // Goes through the REQUEST (captured at req.fire) rather than a live wire -- see the
+  // comment on LoopMatmulStCReq.per_row.
+  stC.io.req.bits.per_row := loop_requesting_st.row_scale_dram_addr =/= 0.U
+  stC.io.req.bits.scale_buf_id_base := loop_requesting_st.scale_buf_id_base
 
   when (stC.io.req.fire) {
     loop_requesting_st.running := true.B
@@ -1095,6 +1421,10 @@ class LoopMatmul(block_size: Int, coreMaxAddrBits: Int, reservation_station_size
 
   when (ldD.io.idle && loops(ldD.io.loop_id).running && loops(ldD.io.loop_id).ldd_started) {
     loops(ldD.io.loop_id).ldd_completed := true.B
+  }
+
+  when (ldScale.io.idle && loops(ldScale.io.loop_id).running && loops(ldScale.io.loop_id).ldscale_started) {
+    loops(ldScale.io.loop_id).ldscale_completed := true.B
   }
 
   when (stC.io.idle && loops(stC.io.loop_id).running && loops(stC.io.loop_id).st_started) {

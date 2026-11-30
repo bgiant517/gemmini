@@ -35,9 +35,18 @@ class LoadController[T <: Data, U <: Data, V <: Data](config: GemminiArrayConfig
   val shrinks = Reg(Vec(load_states, Bool())) // Shrink inputs to accumulator
   val block_strides = Reg(Vec(load_states, UInt(block_stride_bits.W))) // Spad stride during block move-ins
   val pixel_repeats = Reg(Vec(load_states, UInt(pixel_repeats_bits.W)))
+  // merged engine: per-load-state fp16 flag (set by CONFIG_LD). When set, an mvin
+  // loads fp16 (2-byte) data, splitting each logical DRAM row into 2 spad rows.
+  // Default false so a program that never configures fp behaves as a normal int load.
+  val is_fps = RegInit(VecInit(Seq.fill(load_states)(false.B)))
+  // merged engine: per-load-state fp32->int8 mvin flag (set by CONFIG_LD). When set,
+  // this mvin reads fp32 (4-byte) DRAM data and quantizes to int8 into the input spad.
+  val is_fp_mvins = RegInit(VecInit(Seq.fill(load_states)(false.B)))
   val block_rows = meshRows * tileRows
   val block_cols = meshColumns * tileColumns
-  val row_counter = RegInit(0.U(log2Ceil(block_rows).W))
+  // widened to 2*block_rows: an fp16 load writes 2 spad rows per logical DRAM row,
+  // so the counter must reach 2*block_rows-1 (int loads stay <= block_rows).
+  val row_counter = RegInit(0.U(log2Ceil(2*block_rows).W))
 
   val cmd = Queue(io.cmd, ld_queue_length)
 
@@ -55,8 +64,11 @@ class LoadController[T <: Data, U <: Data, V <: Data](config: GemminiArrayConfig
   val config_shrink = config_mvin_rs1.shrink
   val config_block_stride = config_mvin_rs1.stride
   val config_pixel_repeats = config_mvin_rs1.pixel_repeats
+  val config_is_fp = config_mvin_rs1.is_fp.asBool
+  val config_is_fp_mvin = config_mvin_rs1.is_fp_mvin.asBool
 
   val mstatus = cmd.bits.cmd.status
+  val msatp = cmd.bits.cmd.satp
 
   val load_state_id = MuxCase(0.U, Seq((cmd.bits.cmd.inst.funct === LOAD2_CMD) -> 1.U,
     (cmd.bits.cmd.inst.funct === LOAD3_CMD) -> 2.U))
@@ -68,12 +80,36 @@ class LoadController[T <: Data, U <: Data, V <: Data](config: GemminiArrayConfig
   val shrink = shrinks(state_id)
   val block_stride = block_strides(state_id)
   val pixel_repeat = pixel_repeats(state_id)
+  val load_is_fp = is_fps(state_id)
+  val load_is_fp_mvin = is_fp_mvins(state_id)
 
   val all_zeros = vaddr === 0.U
 
   val localaddr_plus_row_counter = localaddr + row_counter
 
-  val actual_rows_read = Mux(stride === 0.U && !all_zeros, 1.U, rows)
+  // merged per-channel scale: an is_scale load is ALWAYS a single acc-row of acc_scale_t
+  // (4B) values -- never fp-split, never shrunk. It reuses LOAD3_CMD's state (2), shared
+  // with the D/bias load, whose shrink/is_fp Regs are stale from a prior op (e.g. an fp
+  // matmul leaves is_fp=1) or uninitialized (shrinks/strides are Reg, not RegInit). If
+  // that stale state leaks in, the DMA byte accounting (alloc bytes_to_read) diverges
+  // from the fixed 64B scale response: shrink=1 -> alloc=16B -> tracker underflow
+  // (Verilator assert); is_fp=1 -> actual_rows_read=2 -> alloc=128B -> bytes_left never
+  // reaches 0 -> cmd_completed never fires -> FireSim HANG. Force clean params for scale.
+  val is_scale_load = localaddr_plus_row_counter.is_scale
+  val eff_shrink    = shrink && !is_scale_load
+  val eff_is_fp     = load_is_fp && !is_scale_load
+  // fp32->int8 mvin: force a 4-byte (acc-bitwidth) DRAM read; never a scale load, and
+  // NOT the fp16 2-row split (fp32 is 1 spad row per logical row).
+  val eff_is_fp_mvin = load_is_fp_mvin && !is_scale_load
+
+  // fp16: each logical DRAM row (cols fp16 = 2*cols bytes) becomes 2 spad rows
+  // (cols/8-fp16 lo half, then hi half), so we issue 2x the row requests.
+  val actual_rows_read = Mux(stride === 0.U && !all_zeros, 1.U,
+    Mux(eff_is_fp, rows << 1, rows))
+
+  // bytes in one spad row (= cols * inputType bytes; 16 for cols=16 int8). Used to
+  // offset to the hi half of a fp16 logical row on odd row_counter values.
+  val row_bytes = cols * (config.inputType.getWidth / 8).U
 
   val DoConfig = cmd.bits.cmd.inst.funct === CONFIG_CMD
   val DoLoad = !DoConfig // TODO change this if more commands are added
@@ -99,16 +135,26 @@ class LoadController[T <: Data, U <: Data, V <: Data](config: GemminiArrayConfig
   io.dma.req.valid := (control_state === waiting_for_command && cmd.valid && DoLoad && cmd_tracker.io.alloc.ready) ||
     control_state === waiting_for_dma_req_ready ||
     (control_state === sending_rows && row_counter =/= 0.U)
-  io.dma.req.bits.vaddr := vaddr + row_counter * stride
+  // fp16: row_counter r -> logical DRAM row (r>>1) at +(r>>1)*stride, plus the hi
+  // half (+row_bytes) on odd r. int: linear (r*stride). laddr advances by 1 per
+  // spad row either way, so fp writes 2*rows consecutive spad rows.
+  io.dma.req.bits.vaddr := Mux(eff_is_fp,
+    vaddr + (row_counter >> 1) * stride + Mux(row_counter(0), row_bytes, 0.U),
+    vaddr + row_counter * stride)
   io.dma.req.bits.laddr := localaddr_plus_row_counter
   io.dma.req.bits.cols := cols
   io.dma.req.bits.repeats := Mux(stride === 0.U && !all_zeros, rows - 1.U, 0.U)
   io.dma.req.bits.block_stride := block_stride
   io.dma.req.bits.scale := scale
-  io.dma.req.bits.has_acc_bitwidth := localaddr_plus_row_counter.is_acc_addr && !shrink
+  // fp mvin reads 4B/elem (acc bitwidth) ONLY for real DRAM reads. Padding (all_zeros=vaddr==0)
+  // is handled by the zero_writer, which writes int8 (1B/elem) to the input spad -- so leaving
+  // has_acc_bitwidth set there would make cmd_tracker.bytes_to_read (4B) exceed the zero path's
+  // int8 bytesRead (1B), and the mvin would never complete (pipeline stall). Exclude all_zeros.
+  io.dma.req.bits.has_acc_bitwidth := (localaddr_plus_row_counter.is_acc_addr && !eff_shrink) || (eff_is_fp_mvin && !all_zeros)
   io.dma.req.bits.all_zeros := all_zeros
   io.dma.req.bits.status := mstatus
-  io.dma.req.bits.pixel_repeats := pixel_repeat
+  io.dma.req.bits.satp := msatp
+  io.dma.req.bits.pixel_repeats := Mux(is_scale_load, 1.U, pixel_repeat)  // scale: never repeat (state 2's pixel_repeat may be stale/garbage)
 
   // Command tracker IO
   cmd_tracker.io.alloc.valid := control_state === waiting_for_command && cmd.valid && DoLoad
@@ -146,6 +192,8 @@ class LoadController[T <: Data, U <: Data, V <: Data](config: GemminiArrayConfig
           shrink := config_shrink
           block_stride := config_block_stride
           pixel_repeat := Mux(config_pixel_repeats === 0.U, 1.U, config_pixel_repeats) // TODO this default value was just added to maintain backwards compatibility. we should deprecate and remove it later
+          load_is_fp := config_is_fp   // merged engine: fp16 load split flag
+          load_is_fp_mvin := config_is_fp_mvin   // merged engine: fp32->int8 mvin flag
           cmd.ready := true.B
         }
 
@@ -184,6 +232,7 @@ class LoadController[T <: Data, U <: Data, V <: Data](config: GemminiArrayConfig
   if (use_firesim_simulation_counters) {
     PerfCounter(io.dma.req.valid && !io.dma.req.ready, "load_dma_wait_cycle", "cycles during which load controller is waiting for DMA to be available")
   }
+
 
   // Assertions
   assert(!(cmd_tracker.io.alloc.fire() && cmd_tracker.io.alloc.bits.bytes_to_read === 0.U), "A single mvin instruction must load more than 0 bytes")

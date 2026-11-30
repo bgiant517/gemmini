@@ -18,7 +18,7 @@ class StoreController[T <: Data : Arithmetic, U <: Data, V <: Data](config: Gemm
   val io = IO(new Bundle {
     val cmd = Flipped(Decoupled(new GemminiCmd(reservation_station_entries)))
 
-    val dma = new ScratchpadWriteMemIO(local_addr_t, accType.getWidth, acc_scale_t_bits)
+    val dma = new ScratchpadWriteMemIO(local_addr_t, accType.getWidth, acc_scale_t_bits, meshColumns*tileColumns)
 
     val completed = Decoupled(UInt(log2Up(reservation_station_entries).W))
 
@@ -64,6 +64,21 @@ class StoreController[T <: Data : Arithmetic, U <: Data, V <: Data](config: Gemm
   val pool_ocols = Reg(UInt(CONFIG_MVOUT_RS1_OUT_COLS_WIDTH.W))
   val pool_upad = Reg(UInt(CONFIG_MVOUT_RS1_UPPER_ZERO_PADDING_WIDTH.W))
   val pool_lpad = Reg(UInt(CONFIG_MVOUT_RS1_LEFT_ZERO_PADDING_WIDTH.W))
+  val output_as_float = RegInit(false.B)
+  val is_fp_out = RegInit(false.B)   // merged: acc is fp32 (raw) vs int32 (->float) when output_as_float
+
+  // per-channel output scale (int path). Latches only the config ENABLE. The per-column
+  // scale vector is DMA-loaded into Scratchpad.scale_buf and snapshotted onto the mvout
+  // request there (P3); StoreController just carries the flag.
+  val per_channel_scale_out = RegInit(false.B)
+
+  // per-row output scale (I axis). Same shape as per_channel: only the config ENABLE is
+  // latched here. The scalar itself is picked out of Scratchpad.scale_buf at dispatch,
+  // indexed by (mvout_rs2.scale_buf_id, row_counter) -- scale_buf_id names the ROW-block
+  // when per-row is active, reusing the field (and its ReservationStation hazard tracking).
+  val per_row_scale_out = RegInit(false.B)
+  // Which resident PWL coefficient set subsequent mvouts use (CONFIG_ST rs1 bits 17:16).
+  val pwl_set_id_out = RegInit(0.U(GemminiISA.PWL_SET_W.W))
 
   val porow_counter = RegInit(0.U(pool_porows.getWidth.W))
   val pocol_counter = RegInit(0.U(pool_pocols.getWidth.W))
@@ -105,6 +120,22 @@ class StoreController[T <: Data : Arithmetic, U <: Data, V <: Data](config: Gemm
   val config_ocols = config_mvout_rs1.ocols
   val config_upad = config_mvout_rs1.upad
   val config_lpad = config_mvout_rs1.lpad
+  val config_output_as_float = config_mvout_rs1.output_as_float
+  val config_is_fp = config_mvout_rs1.is_fp
+  val config_per_channel_scale = config_mvout_rs1.per_channel_scale
+  val config_per_row_scale = config_mvout_rs1.per_row_scale
+  val config_pwl_set_id = config_mvout_rs1.pwl_set_id
+
+  // CONFIG_PWL is its own funct (all four CONFIG cmd_types are taken). It carries one
+  // segment's (breakpoint, slope, intercept) straight through to the coefficient register
+  // file next to AccumulatorScale.
+  val DoConfigPwl = cmd.bits.cmd.inst.funct === CONFIG_PWL
+  io.dma.pwl_cfg.valid     := false.B
+  io.dma.pwl_cfg.bits.set  := cmd.bits.cmd.rs1(7, 6)
+  io.dma.pwl_cfg.bits.seg  := cmd.bits.cmd.rs1(5, 2)
+  io.dma.pwl_cfg.bits.bp   := cmd.bits.cmd.rs1(63, 32)
+  io.dma.pwl_cfg.bits.m    := cmd.bits.cmd.rs2(63, 32)
+  io.dma.pwl_cfg.bits.c    := cmd.bits.cmd.rs2(31, 0)
 
   val config_norm_rs1 = cmd.bits.cmd.rs1.asTypeOf(new ConfigNormRs1(accType.getWidth))
   val config_norm_rs2 = cmd.bits.cmd.rs2.asTypeOf(new ConfigNormRs2(accType.getWidth))
@@ -119,6 +150,7 @@ class StoreController[T <: Data : Arithmetic, U <: Data, V <: Data](config: Gemm
   assert(config_norm_rs1.cmd_type === config_mvout_rs1.cmd_type)
 
   val mstatus = cmd.bits.cmd.status
+  val msatp = cmd.bits.cmd.satp
 
   val current_vaddr = vaddr + row_counter * stride
   val current_localaddr = WireInit(localaddr + (block_counter * block_stride + row_counter))
@@ -132,7 +164,7 @@ class StoreController[T <: Data : Arithmetic, U <: Data, V <: Data](config: Gemm
 
   val DoConfig = cmd.bits.cmd.inst.funct === CONFIG_CMD && config_cmd_type === CONFIG_STORE
   val DoConfigNorm = config.has_normalizations.B && cmd.bits.cmd.inst.funct === CONFIG_CMD && config_cmd_type === CONFIG_NORM
-  val DoStore = !DoConfig && !DoConfigNorm
+  val DoStore = !DoConfig && !DoConfigNorm && !DoConfigPwl
 
   cmd.ready := false.B
 
@@ -169,10 +201,24 @@ class StoreController[T <: Data : Arithmetic, U <: Data, V <: Data](config: Gemm
   io.dma.req.bits.acc_iexp_qln2_inv := iexp_qln2_inv.asTypeOf(io.dma.req.bits.acc_iexp_qln2_inv)
   io.dma.req.bits.acc_norm_stats_id := norm_stats_id
   io.dma.req.bits.acc_scale := acc_scale.asTypeOf(io.dma.req.bits.acc_scale)
+  io.dma.req.bits.output_as_float := output_as_float
+  io.dma.req.bits.is_fp := is_fp_out
+  io.dma.req.bits.per_channel_scale := per_channel_scale_out
+  io.dma.req.bits.scale_buf_id := mvout_rs2.scale_buf_id   // which scale_buf ping-pong buffer (j&1)
+  io.dma.req.bits.scale_vec.foreach(_ := 0.U)   // real values snapshotted from scale_buf in Scratchpad
+  io.dma.req.bits.per_row_scale := per_row_scale_out
+  io.dma.req.bits.pwl_set_id := pwl_set_id_out
+  // Row index WITHIN this mvout's DIM-row block. row_counter advances once per row and only
+  // wraps when block_counter completes, so it is the row index regardless of how many
+  // column-blocks the command covers -- per-row does NOT need max_blocks==1 (unlike
+  // per-channel, whose DIM-wide vector must map 1:1 onto one column-block).
+  io.dma.req.bits.row_scale_sub := row_counter(log2Ceil(block_cols) - 1, 0)
+  io.dma.req.bits.row_scale := 0.U   // real value snapshotted from scale_buf in Scratchpad
 
   io.dma.req.bits.len := Mux(block_counter === blocks - 1.U, ((cols - 1.U) % block_cols.U) + 1.U, block_cols.U)
   io.dma.req.bits.block := block_counter
   io.dma.req.bits.status := mstatus
+  io.dma.req.bits.satp := msatp
   io.dma.req.bits.pool_en := pooling_is_enabled && (wrow_counter =/= 0.U || wcol_counter =/= 0.U)
   io.dma.req.bits.store_en := Mux(pooling_is_enabled, wrow_counter === pool_size - 1.U && wcol_counter === pool_size - 1.U,
     block_counter === blocks - 1.U)
@@ -224,7 +270,11 @@ class StoreController[T <: Data : Arithmetic, U <: Data, V <: Data](config: Gemm
       when (cmd.valid) {
         when(DoConfig) {
           stride := config_stride
-
+          output_as_float := config_output_as_float.asBool
+          is_fp_out := config_is_fp.asBool
+          per_channel_scale_out := config_per_channel_scale.asBool
+          per_row_scale_out := config_per_row_scale.asBool
+          pwl_set_id_out := config_pwl_set_id
           activation := config_activation
           when (!config_acc_scale.asUInt.andR) {
             acc_scale := config_acc_scale.asTypeOf(acc_scale_t)
@@ -245,6 +295,12 @@ class StoreController[T <: Data : Arithmetic, U <: Data, V <: Data](config: Gemm
             pool_ocols := config_ocols
             pool_out_dim := config_pool_out_dim
           }
+          cmd.ready := true.B
+        }
+        .elsewhen(config.has_pwl.B && DoConfigPwl) {
+          // Write one PWL segment's coefficients straight through to the register file
+          // beside AccumulatorScale. No DMA, no queue entry -- it retires immediately.
+          io.dma.pwl_cfg.valid := true.B
           cmd.ready := true.B
         }
         .elsewhen(config.has_normalizations.B && DoConfigNorm) {

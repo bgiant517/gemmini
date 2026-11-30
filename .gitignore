@@ -343,3 +343,13 @@ configs/
 generated-src/
 waveforms/
 
+
+# local backups / IDE state (multi-model NPU work)
+*.bak_*
+*.pre_*
+*_bak
+*.prefix_bak
+.metals/
+.vscode/
+.dualq_pre_backup_*/
+.rank_pre_backup_*/

@@ -3,7 +3,6 @@ package gemmini
 import chisel3._
 import chisel3.util._
 import gemmini.Util.UDValid
-import midas.targetutils.SynthesizePrintf
 
 class XactTrackerEntry[U <: Data](maxShift: Int, spadWidth: Int, accWidth: Int,
                                   spadRows: Int, accRows: Int, maxReqBytes: Int, mvin_scale_t_bits: Int,
@@ -12,6 +11,9 @@ class XactTrackerEntry[U <: Data](maxShift: Int, spadWidth: Int, accWidth: Int,
   val addr = UInt(log2Up(spadRows max accRows).W)
   val is_acc = Bool()
   val accumulate = Bool()
+  val is_fp = Bool()   // merged fp resadd: acc accumulate adds in fp32
+  val is_scale = Bool()   // merged per-channel scale routing
+  val scale_buf_id = UInt(GemminiISA.SCALE_BUF_ID_W.W)
   val has_acc_bitwidth = Bool()
   val scale = UInt(mvin_scale_t_bits.W)
   val repeats = UInt(16.W) // TODO magic number
@@ -103,7 +105,6 @@ class XactTracker[U <: Data](nXacts: Int, maxShift: Int, spadWidth: Int, accWidt
   if (use_firesim_simulation_counters) {
     val cntr = Counter(500000)
     when(cntr.inc()) {
-      printf(SynthesizePrintf("RDMA total latency: %d\n", total_latency))
     }
   }
 }

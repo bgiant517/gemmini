@@ -8,7 +8,7 @@ import org.chipsalliance.cde.config.Parameters
 import freechips.rocketchip.diplomacy.{IdRange, LazyModule, LazyModuleImp}
 import freechips.rocketchip.tile.{CoreBundle, HasCoreParameters}
 import freechips.rocketchip.tilelink._
-import freechips.rocketchip.rocket.MStatus
+import freechips.rocketchip.rocket.{MStatus, PTBR}
 import freechips.rocketchip.rocket.constants.MemoryOpConstants
 
 import Util._
@@ -21,9 +21,13 @@ class StreamReadRequest[U <: Data](spad_rows: Int, acc_rows: Int, mvin_scale_t_b
   val spaddr = UInt(log2Up(spad_rows max acc_rows).W) // TODO use LocalAddr in DMA
   val is_acc = Bool()
   val accumulate = Bool()
+  val is_fp = Bool()   // merged fp resadd: acc accumulate adds in fp32
+  val is_scale = Bool()   // merged per-channel scale: route mvin to scale_buf
+  val scale_buf_id = UInt(GemminiISA.SCALE_BUF_ID_W.W)   // resident scale_buf slot (channel-block)
   val has_acc_bitwidth = Bool()
   val scale = UInt(mvin_scale_t_bits.W)
   val status = new MStatus
+  val satp = new PTBR
   val len = UInt(16.W) // TODO magic number
   val repeats = UInt(16.W) // TODO magic number
   val pixel_repeats = UInt(8.W) // TODO magic number
@@ -39,6 +43,9 @@ class StreamReadResponse[U <: Data](spadWidth: Int, accWidth: Int, spad_rows: In
   val mask = Vec((spadWidth max accWidth) / (aligned_to * 8) max 1, Bool())
   val is_acc = Bool()
   val accumulate = Bool()
+  val is_fp = Bool()   // merged fp resadd: acc accumulate adds in fp32
+  val is_scale = Bool()   // merged per-channel scale: route mvin to scale_buf
+  val scale_buf_id = UInt(GemminiISA.SCALE_BUF_ID_W.W)   // resident scale_buf slot (channel-block)
   val has_acc_bitwidth = Bool()
   val scale = UInt(mvin_scale_t_bits.W)
   val repeats = UInt(16.W) // TODO magic number
@@ -98,6 +105,9 @@ class StreamReader[T <: Data, U <: Data, V <: Data](config: GemminiArrayConfig[T
     io.resp.bits.mask := beatPacker.io.out.bits.mask
     io.resp.bits.is_acc := beatPacker.io.out.bits.is_acc
     io.resp.bits.accumulate := beatPacker.io.out.bits.accumulate
+    io.resp.bits.is_fp := beatPacker.io.out.bits.is_fp
+    io.resp.bits.is_scale := beatPacker.io.out.bits.is_scale
+    io.resp.bits.scale_buf_id := beatPacker.io.out.bits.scale_buf_id
     io.resp.bits.has_acc_bitwidth := beatPacker.io.out.bits.has_acc_bitwidth
     io.resp.bits.scale := RegEnable(xactTracker.io.peek.entry.scale, beatPacker.io.req.fire)
     io.resp.bits.repeats := RegEnable(xactTracker.io.peek.entry.repeats, beatPacker.io.req.fire)
@@ -213,6 +223,7 @@ class StreamReaderCore[T <: Data, U <: Data, V <: Data](config: GemminiArrayConf
       val tl_a = tl.a.bits.cloneType
       val vaddr = Output(UInt(vaddrBits.W))
       val status = Output(new MStatus)
+      val satp = Output(new PTBR)
     }
 
     val untranslated_a = Wire(Decoupled(new TLBundleAWithInfo))
@@ -220,6 +231,7 @@ class StreamReaderCore[T <: Data, U <: Data, V <: Data](config: GemminiArrayConf
     untranslated_a.bits.tl_a := get
     untranslated_a.bits.vaddr := read_vaddr
     untranslated_a.bits.status := req.status
+    untranslated_a.bits.satp := req.satp
 
     // 0 goes to retries, 1 goes to state machine
     val retry_a = Wire(Decoupled(new TLBundleAWithInfo))
@@ -236,6 +248,7 @@ class StreamReaderCore[T <: Data, U <: Data, V <: Data](config: GemminiArrayConf
     io.tlb.req.bits.tlb_req.passthrough := false.B
     io.tlb.req.bits.tlb_req.size := 0.U // send_size
     io.tlb.req.bits.tlb_req.cmd := M_XRD
+    io.tlb.req.bits.tlb_req.satp := tlb_q.io.deq.bits.satp
     io.tlb.req.bits.status := tlb_q.io.deq.bits.status
 
     val translate_q = Module(new Queue(new TLBundleAWithInfo, 1, pipe=true))
@@ -254,6 +267,9 @@ class StreamReaderCore[T <: Data, U <: Data, V <: Data](config: GemminiArrayConf
     io.reserve.entry.shift := read_shift
     io.reserve.entry.is_acc := req.is_acc
     io.reserve.entry.accumulate := req.accumulate
+    io.reserve.entry.is_fp := req.is_fp
+    io.reserve.entry.is_scale := req.is_scale
+    io.reserve.entry.scale_buf_id := req.scale_buf_id
     io.reserve.entry.has_acc_bitwidth := req.has_acc_bitwidth
     io.reserve.entry.scale := req.scale
     io.reserve.entry.repeats := req.repeats
@@ -341,10 +357,14 @@ class StreamWriteRequest(val dataWidth: Int, val maxBytes: Int)(implicit p: Para
   val len = UInt(log2Up((dataWidth/8 max maxBytes)+1).W) // The number of bytes to write
   val block = UInt(8.W) // TODO magic number
   val status = new MStatus
+  val satp = new PTBR
 
   // Pooling variables
   val pool_en = Bool()
   val store_en = Bool()
+  // merged: pooled elements are 32-bit fp32 (output_as_float or is_fp mvout) instead of
+  // int8 lanes. Selects the fp32 sign-aware max lanes in the pooling reduction.
+  val pool_fp32 = Bool()
 }
 
 class StreamWriter[T <: Data: Arithmetic](nXacts: Int, beatBits: Int, maxBytes: Int, dataWidth: Int, aligned_to: Int,
@@ -501,6 +521,11 @@ class StreamWriter[T <: Data: Arithmetic](nXacts: Int, beatBits: Int, maxBytes: 
       val tl_a = tl.a.bits.cloneType
       val vaddr = Output(UInt(vaddrBits.W))
       val status = Output(new MStatus)
+      val satp = Output(new PTBR)
+      // Marks the first beat of a multi-beat burst. Only first beats query TLB;
+      // subsequent beats reuse the cached paddr to avoid mid-burst TLB miss
+      // that can create a circular deadlock with L2 SourceD via PTW.
+      val first_of_burst = Output(Bool())
     }
 
     val untranslated_a = Wire(Decoupled(new TLBundleAWithInfo))
@@ -509,6 +534,8 @@ class StreamWriter[T <: Data: Arithmetic](nXacts: Int, beatBits: Int, maxBytes: 
     untranslated_a.bits.tl_a := Mux(write_full, putFull, putPartial)
     untranslated_a.bits.vaddr := write_vaddr
     untranslated_a.bits.status := req.status
+    untranslated_a.bits.satp := req.satp
+    untranslated_a.bits.first_of_burst := state === s_writing_new_block
 
     // 0 goes to retries, 1 goes to state machine
     val retry_a = Wire(Decoupled(new TLBundleAWithInfo))
@@ -523,12 +550,16 @@ class StreamWriter[T <: Data: Arithmetic](nXacts: Int, beatBits: Int, maxBytes: 
     val tlb_q = Module(new Queue(new TLBundleAWithInfo, 1, pipe=true))
     tlb_q.io.enq <> tlb_arb.io.out
 
-    io.tlb.req.valid := tlb_q.io.deq.fire
+    // Only the first beat of a burst queries the TLB. Subsequent beats target
+    // the same 64B-aligned region (TileLink protocol guarantees same address
+    // across multi-beat A-channel bursts), so they reuse the cached paddr.
+    io.tlb.req.valid := tlb_q.io.deq.fire && tlb_q.io.deq.bits.first_of_burst
     io.tlb.req.bits := DontCare
     io.tlb.req.bits.tlb_req.vaddr := tlb_q.io.deq.bits.vaddr
     io.tlb.req.bits.tlb_req.passthrough := false.B
     io.tlb.req.bits.tlb_req.size := 0.U // send_size
     io.tlb.req.bits.tlb_req.cmd := M_XWR
+    io.tlb.req.bits.tlb_req.satp := tlb_q.io.deq.bits.satp
     io.tlb.req.bits.status := tlb_q.io.deq.bits.status
 
     val translate_q = Module(new Queue(new TLBundleAWithInfo, 1, pipe=true))
@@ -538,15 +569,46 @@ class StreamWriter[T <: Data: Arithmetic](nXacts: Int, beatBits: Int, maxBytes: 
       shadow_retry_a.io.enq.valid := tlb_q.io.deq.valid
       shadow_retry_a.io.enq.bits  := tlb_q.io.deq.bits
     }
-    translate_q.io.deq.ready := tl.a.ready || io.tlb.resp.miss
+    // Per-burst paddr cache. First beat queries TLB normally and writes here;
+    // subsequent beats of the same burst use this cached paddr and never query
+    // TLB again. This prevents the (TLB-miss -> PTW -> L2.SinkA -> SourceD)
+    // circular deadlock when SourceD is occupied by this very burst.
+    val burst_paddr = Reg(UInt(paddrBits.W))
+    val burst_paddr_valid = RegInit(false.B)
 
-    retry_a.valid := translate_q.io.deq.valid && io.tlb.resp.miss
+    val is_first_beat = translate_q.io.deq.bits.first_of_burst
+
+    // For first beat: deq drains on tl.a.ready or on a miss (-> retry path).
+    // For non-first beat: deq drains only when tl.a is ready AND the cached
+    // paddr is valid (it always should be by the time a non-first beat
+    // reaches deq; this also gates against the very first burst before any
+    // first-beat translation has completed).
+    translate_q.io.deq.ready := Mux(is_first_beat,
+      tl.a.ready || io.tlb.resp.miss,
+      tl.a.ready && burst_paddr_valid)
+
+    // Only first beats can trigger a retry (only they query the TLB).
+    retry_a.valid := translate_q.io.deq.valid && is_first_beat && io.tlb.resp.miss
     retry_a.bits := translate_q.io.deq.bits
     assert(!(retry_a.valid && !retry_a.ready))
 
-    tl.a.valid := translate_q.io.deq.valid && !io.tlb.resp.miss
+    tl.a.valid := translate_q.io.deq.valid && Mux(is_first_beat,
+      !io.tlb.resp.miss,
+      burst_paddr_valid)
     tl.a.bits := translate_q.io.deq.bits.tl_a
-    tl.a.bits.address := RegEnableThru(io.tlb.resp.paddr, RegNext(io.tlb.req.fire))
+    tl.a.bits.address := Mux(is_first_beat,
+      RegEnableThru(io.tlb.resp.paddr, RegNext(io.tlb.req.fire)),
+      burst_paddr)
+
+    // Capture paddr from the first beat's successful TLB translation. The
+    // arbiter priority (retry_a > shadow_retry_a > untranslated_a) guarantees
+    // that no non-first beat can reach translate_q.deq before its burst's
+    // first beat has updated burst_paddr.
+    when (translate_q.io.deq.fire && is_first_beat && !io.tlb.resp.miss) {
+      burst_paddr := io.tlb.resp.paddr
+      burst_paddr_valid := true.B
+    }
+
 
     tl.d.ready := xactBusy.orR
 
@@ -596,10 +658,31 @@ class StreamWriter[T <: Data: Arithmetic](nXacts: Int, beatBits: Int, maxBytes: 
         VecInit(m.zipWithIndex.map{case ((x, y), i) => if (i < block_cols) maxOf(x, y) else y}).asUInt
       }
 
+      // merged: fp32 pooling lanes. When the mvout writes 32-bit elements (output_as_float
+      // int32->float, or is_fp raw fp32), the running max must compare whole IEEE-754 fp32
+      // values, not int8 lanes. No FPU needed: for NaN-free data fp32 ordering is a
+      // sign-aware integer compare (signs differ -> non-negative wins; both non-negative ->
+      // larger magnitude; both negative -> smaller magnitude). -0.0 vs +0.0 picks +0.0.
+      val pooled_fp32 = {
+        val cols = dataWidth / 32
+        val v1 = io.req.bits.data.asTypeOf(Vec(cols, UInt(32.W)))
+        val v2 = data_single_block.asTypeOf(Vec(cols, UInt(32.W)))
+        def fpMax(a: UInt, b: UInt): UInt = {
+          val a_gt = Mux(a(31) =/= b(31), b(31),
+                     Mux(a(31), a(30,0) < b(30,0),
+                                a(30,0) > b(30,0)))
+          Mux(a_gt, a, b)
+        }
+        VecInit(v1.zip(v2).zipWithIndex.map { case ((x, y), i) =>
+          if (i < block_cols) fpMax(x, y) else y
+        }).asUInt
+      }
+
       req := io.req.bits
       req.len := io.req.bits.block * inputTypeRowBytes.U + io.req.bits.len
 
-      data_single_block := Mux(io.req.bits.pool_en, pooled, io.req.bits.data)
+      data_single_block := Mux(io.req.bits.pool_en,
+        Mux(io.req.bits.pool_fp32, pooled_fp32, pooled), io.req.bits.data)
       data_blocks(io.req.bits.block) := io.req.bits.data
 
       bytesSent := 0.U

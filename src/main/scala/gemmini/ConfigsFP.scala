@@ -49,6 +49,7 @@ object GemminiFPConfigs {
     use_dedicated_tl_port = false,
     use_shared_ext_mem = false,
     inputType = Float(8, 24),
+    weightType = Float(8, 24),
     spatialArrayOutputType = Float(8, 24),
     accType = Float(8, 24),
 

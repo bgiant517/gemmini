@@ -15,6 +15,7 @@ object GemminiCustomConfigs {
   // Create your own configs here
   val baselineInferenceConfig = defaultConfig.copy(
     has_training_convs = false,
+    use_firesim_simulation_counters = true,
   )
 
   val highPerfInferenceConfig = defaultConfig.copy(

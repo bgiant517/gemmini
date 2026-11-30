@@ -3,7 +3,8 @@ package gemmini
 import chisel3._
 import chisel3.util._
 
-class LocalAddr(sp_banks: Int, sp_bank_entries: Int, acc_banks: Int, acc_bank_entries: Int) extends Bundle {
+class LocalAddr(sp_banks: Int, sp_bank_entries: Int, acc_banks: Int, acc_bank_entries: Int, acc_block_size: Int) extends Bundle {
+  require(isPow2(acc_block_size), "acc_block_size (DIM) must be a power of 2")
   private val localAddrBits = 32 // TODO magic number
 
   private val spAddrBits = log2Ceil(sp_banks * sp_bank_entries)
@@ -22,8 +23,19 @@ class LocalAddr(sp_banks: Int, sp_bank_entries: Int, acc_banks: Int, acc_bank_en
   val accumulate = Bool()
   val read_full_acc_row = Bool()
   val norm_cmd = NormCmd()
+  // merged engine: fp accumulate flag for the acc (used by fp resadd's mvin-
+  // accumulate so the shared acc adder picks fp_sum). Placed BELOW norm_cmd so
+  // norm_cmd keeps its bit position (SW hardcodes norm_cmd at bit 26).
+  val is_fp = Bool()
+  // merged engine: per-channel scale mvin routing. When set, the DMA read response
+  // is diverted to scale_buf instead of the spad/acc mvin path.
+  val is_scale = Bool()
+  // merged engine: which resident scale_buf slot this scale load targets (channel-block
+  // index). SCALE_BUF_ID_W bits => up to SCALE_BUF_SLOTS blocks = SCALE_BUF_SLOTS*DIM
+  // output channels (32 slots => 512 ch).
+  val scale_buf_id = UInt(GemminiISA.SCALE_BUF_ID_W.W)
 
-  private val metadata_w = is_acc_addr.getWidth + accumulate.getWidth + read_full_acc_row.getWidth + norm_cmd.getWidth
+  private val metadata_w = is_acc_addr.getWidth + accumulate.getWidth + read_full_acc_row.getWidth + norm_cmd.getWidth + is_fp.getWidth + is_scale.getWidth + scale_buf_id.getWidth
   assert(maxAddrBits + metadata_w < 32)
 
   val garbage = UInt(((localAddrBits - maxAddrBits - metadata_w - 1) max 0).W)
@@ -32,8 +44,23 @@ class LocalAddr(sp_banks: Int, sp_bank_entries: Int, acc_banks: Int, acc_bank_en
 
   def sp_bank(dummy: Int = 0) = if (spAddrBits == spBankRowBits) 0.U else data(spAddrBits - 1, spBankRowBits)
   def sp_row(dummy: Int = 0) = data(spBankRowBits - 1, 0)
-  def acc_bank(dummy: Int = 0) = if (accAddrBits == accBankRowBits) 0.U else data(accAddrBits - 1, accBankRowBits)
-  def acc_row(dummy: Int = 0) = data(accBankRowBits - 1, 0)
+  // def acc_bank(dummy: Int = 0) = if (accAddrBits == accBankRowBits) 0.U else data(accAddrBits - 1, accBankRowBits)
+  // def acc_row(dummy: Int = 0) = data(accBankRowBits - 1, 0)
+  // acc bank 를 block이 round robin 방식으로 쓰도록 수정
+  private val accBlockSize = acc_block_size // DIM 단위로 뱅크 순환 (정사각 mesh = meshRows*tileRows)
+  private val accBlockOffsetBits = log2Ceil(accBlockSize) // 예: DIM=16 -> 4 bits, DIM=8 -> 3 bits
+  def acc_bank(dummy: Int = 0) = data(accBlockOffsetBits + accBankBits - 1, accBlockOffsetBits)
+  // 예: 4뱅크, 16개 블록 크기 -> data(4+2-1, 4) -> data(5, 4)
+
+  def acc_row(dummy: Int = 0) = {
+    // 뱅크 선택 비트보다 상위에 있는 비트들
+    val upper_bits = data(accAddrBits - 1, accBlockOffsetBits + accBankBits)
+    // 블록 내 오프셋 비트들
+    val lower_bits = data(accBlockOffsetBits - 1, 0)
+
+    // 두 비트 그룹을 합쳐서(concatenate) 최종 행 주소를 만듭니다.
+    Cat(upper_bits, lower_bits)
+  }
 
   def full_sp_addr(dummy: Int = 0) = data(spAddrBits - 1, 0)
   def full_acc_addr(dummy: Int = 0) = data(accAddrBits - 1, 0)
@@ -95,6 +122,8 @@ class LocalAddr(sp_banks: Int, sp_bank_entries: Int, acc_banks: Int, acc_bank_en
     is_acc_addr := true.B
     accumulate := true.B
     read_full_acc_row := true.B
+    is_scale := false.B
+    scale_buf_id := 0.U
     garbage_bit := 1.U
     data := ~(0.U(maxAddrBits.W))
   }
@@ -107,29 +136,35 @@ object LocalAddr {
     // function will also cast unnecessary garbage bits to 0, which may help reduce multiplier/adder bitwidths
     val result = WireInit(t.asTypeOf(local_addr_t))
     if (result.garbage_bit.getWidth > 0) result.garbage := 0.U
+    result.is_scale := false.B   // default: normal mvin/mvout, not a scale load
+    result.scale_buf_id := 0.U
     result
   }
 
-  def cast_to_sp_addr[T <: Data](local_addr_t: LocalAddr, t: T): LocalAddr = {
+  def cast_to_sp_addr[T <: Data](local_addr_t: LocalAddr, t: T, is_scale: Bool = false.B): LocalAddr = {
     // This function is a wrapper around cast_to_local_addr, but it assumes that the input will not be the garbage
     // address
     val result = WireInit(cast_to_local_addr(local_addr_t, t))
     result.is_acc_addr := false.B
     result.accumulate := false.B
     result.read_full_acc_row := false.B
+    result.is_scale := is_scale
 
     // assert(!result.garbage_bit, "cast_to_sp_addr doesn't work on garbage addresses")
 
     result
   }
 
-  def cast_to_acc_addr[T <: Data](local_addr_t: LocalAddr, t: T, accumulate: Bool, read_full: Bool): LocalAddr = {
+  def cast_to_acc_addr[T <: Data](local_addr_t: LocalAddr, t: T, accumulate: Bool, read_full: Bool, is_fp: Bool = false.B, is_scale: Bool = false.B, scale_buf_id: UInt = 0.U): LocalAddr = {
     // This function is a wrapper around cast_to_local_addr, but it assumes that the input will not be the garbage
     // address
     val result = WireInit(cast_to_local_addr(local_addr_t, t))
     result.is_acc_addr := true.B
     result.accumulate := accumulate
     result.read_full_acc_row := read_full
+    result.is_fp := is_fp
+    result.is_scale := is_scale
+    result.scale_buf_id := scale_buf_id
 
     // assert(!result.garbage_bit, "cast_to_acc_addr doesn't work on garbage addresses")
 

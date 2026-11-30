@@ -18,6 +18,7 @@ case class GemminiArrayConfig[T <: Data : Arithmetic, U <: Data, V <: Data](
                                                                              opcodes: OpcodeSet = OpcodeSet.custom3,
 
                                                                              inputType: T,
+                                                                             weightType: T,
                                                                              spatialArrayOutputType: T,
                                                                              accType: T,
 
@@ -25,8 +26,8 @@ case class GemminiArrayConfig[T <: Data : Arithmetic, U <: Data, V <: Data](
 
                                                                              tileRows: Int = 1,
                                                                              tileColumns: Int = 1,
-                                                                             meshRows: Int = 16,
-                                                                             meshColumns: Int = 16,
+                                                                             meshRows: Int = 32,
+                                                                             meshColumns: Int = 32,
 
                                                                              ld_queue_length: Int = 8,
                                                                              st_queue_length: Int = 2,
@@ -87,12 +88,27 @@ case class GemminiArrayConfig[T <: Data : Arithmetic, U <: Data, V <: Data](
                                                                              has_nonlinear_activations: Boolean = true,
                                                                              has_dw_convs: Boolean = true,
                                                                              has_normalizations: Boolean = false,
+                                                                             // Piecewise-linear activation on the mvout (Activation.PWL, which reuses the
+                                                                             // IGELU encoding -- see Activation.scala). pwl_segments is an accuracy knob,
+                                                                             // not an area knob: each lane has exactly ONE MulAddRecFN regardless, and
+                                                                             // raising the count only adds breakpoint comparators and mux width.
+                                                                             // Measured minimax error for SiLU with pinned asymptotes:
+                                                                             //   4 seg 0.1187 | 6 seg 0.0239 | 8 seg ~0.014 | 12 seg 0.00886
+                                                                             has_pwl: Boolean = false,
+                                                                             pwl_segments: Int = 8,
+                                                                             pwl_sets: Int = 4,
                                                                              has_first_layer_optimizations: Boolean = true,
 
                                                                              use_firesim_simulation_counters: Boolean = false,
 
                                                                              use_shared_ext_mem: Boolean = false,
                                                                              clock_gate: Boolean = false,
+
+                                                                             // merged engine: instantiate the shared fp32 accumulator adder
+                                                                             // (DIM AddRecFN, reinterpreting the 32-bit acc cell as Float(8,24))
+                                                                             // alongside the per-bank int32 adders. Only the merged config sets
+                                                                             // this; stock int/fp Gemminis leave it false so no fp adder is built.
+                                                                             support_fp: Boolean = false,
 
                                                                              headerFileName: String = "gemmini_params.h"
                                                        ) {
@@ -107,7 +123,7 @@ case class GemminiArrayConfig[T <: Data : Arithmetic, U <: Data, V <: Data](
   }
   require (!acc_singleported || (acc_sub_banks <= 4 && isPow2(acc_sub_banks)))
 
-  val local_addr_t = new LocalAddr(sp_banks, sp_bank_entries, acc_banks, acc_bank_entries)
+  val local_addr_t = new LocalAddr(sp_banks, sp_bank_entries, acc_banks, acc_bank_entries, meshRows * tileRows)
 
   val mvin_scale_t = mvin_scale_args match {
     case Some(ScaleArguments(_, _, t, _, _, _)) => t
