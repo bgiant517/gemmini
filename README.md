@@ -293,20 +293,20 @@ FPGA 시뮬레이션(FireSim) 타깃(`FireSimSaturnMergedNPUConfig`, `firechip/.
 | dataflow | Weight-Stationary 만 지원 (OS 경로 삭제, `ExecuteController.scala:534-538`) |
 | SW API | `tiled_matmul(..., is_mpgemm, irq_enable, output_as_float)` (`gemmini.h:2583`), `ternary_gemm_auto()` (`:2817`), `ternary_gemm_auto_irq()` (`:2931`) |
 
-```mermaid
-flowchart LR
-  subgraph OLD["기존: systolic mesh 16×16"]
-    direction LR
-    P1["PE"] --> P2["PE"] --> P3["…"] --> P4["PE"]
-    P1 -.-> Q1["PE"]
-  end
-  subgraph NEW["수정판: 내적 lane 64개"]
-    direction TB
-    A["A 행 (16 × int8)<br/>Buffvector 로 double-buffer"] --> L0["lane 0~15<br/>int8 PE ×16 → adder tree"]
-    A --> L1["lane 16~63<br/>ternary PE ×16 → adder tree<br/>(is_mpgemm 일 때만 유효)"]
-    L0 --> D0["+ bias D<br/>(Buffadderlight)"] --> C0["C 행 16개"]
-    L1 --> D1["+ bias D"] --> C1["C 행 48개"]
-  end
+```text
+기존: systolic mesh 16×16                         수정판: 내적 lane 64개 (broadcast → reduce)
+
+ A 행 0 ─► PE ─► PE ─► PE ─► … ─► PE               A 행 (int8 ×16, Buffvector 로 double-buffer)
+           │     │     │          │                  │
+ A 행 1 ─► PE ─► PE ─► PE ─► … ─► PE                 ├─► lane 0  : int8 PE ×16 ─► adder tree ─► +D ─► C 열 0
+           │     │     │          │                  ├─► lane 1  : int8 PE ×16 ─► adder tree ─► +D ─► C 열 1
+   …       ▼     ▼     ▼          ▼                  │   …                      (lane 0~15 = int8 모드)
+ A 행 15 ► PE ─► PE ─► PE ─► … ─► PE                 ├─► lane 16 : ternary PE ×16 ─► adder tree ─► +D ─► C 열 16
+           ▼     ▼     ▼          ▼                  │   …                      (lane 16~63 = is_mpgemm 일 때만)
+        부분합 ↓ 열마다 accumulator 로               └─► lane 63
+
+ 입력은 오른쪽으로, 부분합은 아래로 한 칸씩 이동    입력 행 하나를 모든 lane 에 동시에 뿌리고,
+ (PE 가 이웃 PE 에게 전달)                           각 lane 이 내적 하나를 완성 (매 사이클 C 행 하나)
 ```
 
 **동작.**
