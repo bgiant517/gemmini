@@ -11,7 +11,7 @@
 1. [배경: 왜 바꿨나](#1-배경-왜-바꿨나)
 2. [전체 구조와 변경 위치](#2-전체-구조와-변경-위치) — 블록도, 모듈 인스턴스 트리, src 파일별 역할·변경량
 3. [빌드 구성 (MergedGemminiConfig)](#3-빌드-구성-mergedgemminiconfig)
-4. [연산 기능](#4-연산-기능) — 어레이 교체, fp16, fp32 I/O, per-channel scale, pooling, resadd, PWL, transpose, fusion
+4. [연산 기능](#4-연산-기능) — 어레이 교체, fp16, fp32 I/O, per-channel scale, pooling, resadd, PWL, transpose
 5. [스케줄링 기능](#5-스케줄링-기능-여러-모델이-npu-를-나눠-쓰기-위한-수정) — 완료 인터럽트, FENCE, rank queue, slice, HOLD/ABORT
 6. [ISA 요약표](#6-isa-요약표)
 7. [소프트웨어 (gemmini-rocc-tests) 변경](#7-소프트웨어-gemmini-rocc-tests-변경)
@@ -279,8 +279,7 @@ FPGA 시뮬레이션(FireSim) 타깃(`FireSimSaturnMergedNPUConfig`, `firechip/.
 | 4.7 | fp32 residual add | `LOOP_WS` rs2 bit3 `resadd_fp` | 어레이 미사용, 뱅크 공유 fp32 accumulator adder | `AccumulatorMem.scala`, `Scratchpad.scala` |
 | 4.8 | PWL activation | `ACT_PWL=3`, funct 34 `CONFIG_PWL`, `CONFIG_ST` bit17:16 `pwl_set_id` | 4 set × 12 segment 계수 레지스터 파일, lane 당 곱셈-덧셈기(FMA) 1개 | `AccumulatorScale.scala`, `StoreController.scala` |
 | 4.9 | A-transpose | `CONFIG_EX` bit8 (기존) | Transposer 모듈 → ExecuteController 내부 DIM×DIM 레지스터 | `ExecuteController.scala` |
-| 4.10 | fusion 노브 | 새 HW 없음 (`LOOP_CONV_WS` in/out stride 재사용) | concat 버퍼 직접 기록, 채널 슬라이스 제자리 읽기 | `gemmini.h` |
-| 4.11 | GEMV loop (**폐기**) | funct 23~28 | LoopMatmul 복제 + 출력을 scratchpad 에 남기는 모드. **폐기된 시도. Controller 에서 인스턴스화 주석 처리됨** | `GemvLoopMatmul.scala` |
+| 4.10 | GEMV loop (**폐기**) | funct 23~28 | LoopMatmul 복제 + 출력을 scratchpad 에 남기는 모드. **폐기된 시도. Controller 에서 인스턴스화 주석 처리됨** | `GemvLoopMatmul.scala` |
 
 ### 4.1 연산 어레이 교체: systolic mesh → 내적 lane 배열
 
@@ -611,29 +610,7 @@ wontolic.io.a.bits := Mux(cntl.a_transpose, xt_row.asTypeOf(Vec(meshColumns, inp
 
 B-transpose 는 lane 구조 덕분에 버퍼가 필요 없습니다 (4.1). preload 와 compute 를 겹치는 최적화는 a_transpose 일 때 꺼지고, 타일은 DIM 꽉 찬 크기여야 합니다.
 
-### 4.10 fusion 노브 (stride override)
-
-**무엇인가.** conv 의 입력/출력 **pixel stride 를 채널 수보다 크게** 주면, 채널이 가장 안쪽 축인(NHWC) 더 넓은 텐서에서 채널 일부만 제자리에서 읽거나(crop 복사 생략), 여러 레이어 출력을 이어 붙인(concat) 버퍼의 자기 자리에 conv 결과를 바로 쓸 수(concat 복사 생략) 있습니다. HW 는 upstream 의 `LOOP_CONV_WS_CONFIG_4` in/out stride 필드를 그대로 쓰고, 원소 크기(1 B / 4 B)만 곱해 줍니다. 노브는 소프트웨어 전역 변수 두 개입니다.
-
-| 항목 | 내용 |
-|---|---|
-| ISA | 새 비트 없음 (`LOOP_CONV_WS_CONFIG_4` rs2: in_stride[63:48], weight_stride[47:32], out_stride[31:16]) |
-| HW 파일 | `LoopConv.scala:291-295` (입력 주소), `:916-921` (출력 주소) |
-| SW API | `gemmini_conv_in_stride_override`, `gemmini_conv_out_stride_override` (`gemmini.h:1474-1481`); `tiled_conv_auto` / `tiled_conv_auto_irq` 가 소비 (`:5200-5201, 5669-5670`) |
-
-```c
-// gemmini.h:5200-5201
-int in_stride  = gemmini_conv_in_stride_override  ? (int)gemmini_conv_in_stride_override  : in_channels;
-int out_stride = gemmini_conv_out_stride_override ? (int)gemmini_conv_out_stride_override : out_channels;
-```
-```scala
-// LoopConv.scala:916  (출력 주소)
-((b*out_row_dim*out_col_dim +& orow*out_col_dim +& ocol) * out_stride +& och) * out_elem_bytes
-```
-
-ncnn 통합 코드(`npu_gemmini.cpp`, `convolution_riscv.cpp`)가 Concat/Crop 레이어를 만나면 이 두 변수를 설정합니다.
-
-### 4.11 GEMV(행렬 × 벡터) loop (funct 23~28) — 폐기 (소스에만 존재)
+### 4.10 GEMV(행렬 × 벡터) loop (funct 23~28) — 폐기 (소스에만 존재)
 
 `GemvLoopMatmul.scala`(1207줄)는 `LoopMatmul` 을 복제해 (1) 결과 C 를 accumulator 가 아니라 **scratchpad 뱅크에 직접 쓰고** 다음 matmul 의 A 로 쓰는 `c_ex_spad_id` 모드, (2) B 를 `i==0` 에서만 preload 하는 M=1 특화를 넣은 것입니다. ISA 번호(23~28)와 SW 래퍼 `gemv_auto()` (`gemmini.h:2718`) 도 있습니다. 그러나 이 시도는 **폐기**되었습니다. `Controller.scala:789-794` 의 인스턴스화가 주석 처리되어 현재 빌드에는 들어 있지 않고, 워크로드도 호출하지 않습니다. 이 funct 가 ReservationStation 에 도달하면 `assert(is_load || is_store || is_ex)` 에 걸립니다.
 ## 5. 스케줄링 기능 (여러 모델이 NPU 를 나눠 쓰기 위한 수정)
@@ -878,7 +855,7 @@ when (walk_pending && !deq_fire && ch_count(walk_ch) === 0.U) {
 
 | funct | 이름 | rs1 | rs2 | 처리 위치 | 절 |
 |---|---|---|---|---|---|
-| 23~28 | `GEMV_LOOP_WS*` | LOOP_WS 와 동일 구조 | | (폐기, 미연결) | 4.11 |
+| 23~28 | `GEMV_LOOP_WS*` | LOOP_WS 와 동일 구조 | | (폐기, 미연결) | 4.10 |
 | 29 | `COMPLETE` | [0] hold 해제 | 0 | ReservationStation store 큐에서 은퇴 → IRQ | 5.1 |
 | 30 | `CLEAR` | [0]=0: legacy 카운터 −1 | | RoCC 포트 | 5.1 |
 | 31 | `FENCE` | 0 | 0 | ReservationStation (전체 대기) | 5.2 |
@@ -925,7 +902,7 @@ flowchart TB
 
 | 영역 | 주요 심볼 (줄) | 설명 |
 |---|---|---|
-| 데이터 형식 전역 노브 | `gemmini_is_fp` (1313), `gemmini_conv_full_c` (1320), `gemmini_force_output_as_float` (1343), `gemmini_resadd_fp` (1357), `gemmini_per_channel_scale`/`gemmini_scale_addr` (1365-1368), `gemmini_per_row_scale` (1390), `gemmini_pwl_set` (1398), `gemmini_conv_input_fp32`/`_scale` (1470-1472), `gemmini_conv_in/out_stride_override` (1474-1481) | 연산 래퍼 호출 전에 설정하면 config 명령 비트로 pack 됨 |
+| 데이터 형식 전역 노브 | `gemmini_is_fp` (1313), `gemmini_conv_full_c` (1320), `gemmini_force_output_as_float` (1343), `gemmini_resadd_fp` (1357), `gemmini_per_channel_scale`/`gemmini_scale_addr` (1365-1368), `gemmini_per_row_scale` (1390), `gemmini_pwl_set` (1398), `gemmini_conv_input_fp32`/`_scale` (1470-1472) | 연산 래퍼 호출 전에 설정하면 config 명령 비트로 pack 됨 |
 | config 명령 | `gemmini_extended3_config_ex` (1539), `gemmini_extended5_config_ld` (1553), `gemmini_config_ld_fp_mvin` (1575), `gemmini_extended3_config_st` (1578), `gemmini_extended_config_st_float` (1590), `gemmini_config_pwl` (1441), `gemmini_pwl_reissue` (1459) | §4 의 신규 비트를 채움 |
 | 루프 명령 | `gemmini_loop_ws` (1658), `gemmini_loop_conv_ws` (1682), `gemmini_gemv_loop_ws` (1670) | funct 32/33 (scale 주소) 자동 발행 |
 | 스케줄링 | `gemmini_complete_irq` (1210), `gemmini_clear` (1192), `gemmini_fence_hw` (1201), `gemmini_irq_status` (1257) + `GEMMINI_IRQ_*` 매크로, `gemmini_rank_set` (1229), `gemmini_rank_ctl_abort` (1236), `gemmini_slice_tier` (1220, no-op) | §5 |
@@ -971,7 +948,7 @@ fp16 전용 래퍼 `tiled_matmul_auto_fp`, `tiled_resadd_auto_fp` 는 `include/g
 | **ternary / int2 / mpgemm** | 가중치가 {−1, 0, +1} 인 BitNet 형식. 2 bit 로 저장, `is_mpgemm` 모드에서 64 lane 사용 |
 | **2-pass** | fp16 K=16 내적을 8 + 8 로 나누어 두 번 곱하고 합치는 방식 (spad 행이 128 bit 라서) |
 | **per-channel / per-row scale** | 출력 열(채널) 또는 행마다 다른 양자화 해제(dequantization) 배율 |
-| **stride** | 메모리에서 다음 행(또는 다음 픽셀)까지의 간격. 채널 수보다 크게 주면 큰 텐서의 일부만 읽고 쓸 수 있음 |
+| **stride** | 메모리에서 다음 행(또는 다음 픽셀)까지의 간격 |
 | **PWL** | piecewise-linear. 활성 함수를 구간별 1차식으로 근사 |
 | **bank (rank bank)** | 프로세스 하나의 명령 chain 과 그 상태(rank·eligibility 등)를 담는 단위. 8개. `satp.ppn` 으로 식별 |
 | **chain / pool** | pool 은 모든 bank 가 공유하는 명령 저장소(2048칸), chain 은 그 안에서 bank 하나에 속한 명령을 이은 연결 리스트 |
