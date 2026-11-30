@@ -110,7 +110,7 @@ Gemmini  (Controller.scala ☆)                      ← RoCC 가속기 최상�
 │           │   ├── FpPE ×8  └ Fp16MulUnit (MulRecFN + RecFNToRecFN)
 │           │   └── FpAdderTree (AddRecFN ×7, 3단)
 │           └── FpBuffadderlight ×16  (Bufferadder.scala ★) ← 2-pass 누적 (AddRecFN)
-├── Im2Col  (Im2Col.scala)                          ← 현재 구성에서 미사용
+├── Im2Col  (Im2Col.scala)                          ← 인스턴스만 존재. hasIm2Col=false 고정이라 요청이 가지 않음 (conv 의 im2col 은 LoopConv 주소 생성이 담당)
 └── Scratchpad  (Scratchpad.scala ☆)                ← 온칩 메모리 서브시스템
     ├── StreamReader  (DMA.scala ☆)                 ← DRAM → spad/acc
     │   └── StreamReaderCore
@@ -205,7 +205,7 @@ Gemmini  (Controller.scala ☆)                      ← RoCC 가속기 최상�
 | `FpMvinScaler.scala` | 신규 (86줄) | DRAM fp32 16개 → `round(x·scale)` → int8 ±127 clamp. `is_fp_mvin` 전용 |
 | `VectorScalarMultiplier.scala` | 기존 | mvin 데이터에 스칼라 scale 을 곱하는 유닛(int 경로). fp 는 identity 통과 |
 | `PixelRepeater.scala` | 기존 | conv 첫 레이어 최적화용 픽셀 복제기(mvin 경로) |
-| `Im2Col.scala` | 수정(소규모) | conv 입력을 행렬로 펼치는(im2col) 유닛 (현재 빌드 미사용) |
+| `Im2Col.scala` | 수정(소규모) | conv 입력을 행렬로 펼치는(im2col) HW 유닛. `Controller.scala:901` 에서 인스턴스화되지만 `GemminiConfigs.scala:189` 의 `hasIm2Col = false` 고정(upstream 과 동일)으로 `im2col_en` 이 상수 0 이라 동작하지 않음. 실제 conv 의 im2col 은 `LoopConv` 가 `LOOP_CONV_WS` 주소 계산으로 수행 |
 | `SharedExtMem.scala` | 수정 | 두 Gemmini 인스턴스가 메모리를 공유할 때의 외부 SRAM 래퍼(`DualGemminiFp16Config` 용) |
 | `SyncMem.scala` | 기존 | 단일/듀얼 포트 SRAM 래퍼 |
 | `ZeroWriter.scala` | 기존 | 패딩 영역에 0 을 쓰는 mvin 보조 유닛 |
